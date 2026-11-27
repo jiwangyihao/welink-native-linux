@@ -179,6 +179,14 @@ function installPlatformMain({ electron, appRoot, prepareExit }) {
       case 'capabilities': return capabilities();
       case 'theme': return theme();
       case 'autostart-get': return autostart.get();
+      case 'system-idle-time': {
+        if (!electron.powerMonitor || typeof electron.powerMonitor.getSystemIdleTime !== 'function')
+          throw failure('ENOTSUP', 'System idle time is unavailable');
+        const seconds = electron.powerMonitor.getSystemIdleTime();
+        if (!Number.isInteger(seconds) || seconds < 0)
+          throw failure('EIO', 'The desktop returned an invalid system idle time');
+        return seconds;
+      }
       case 'window-minimize': currentWindow(registered).minimize(); return;
       case 'window-disable-shortcuts':
         registered.ignoreShortcuts = true;

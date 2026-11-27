@@ -119,7 +119,7 @@ function install() {
 // This executes in the real, canonical pedestal main frame. The production
 // facade registers through its real ipcRenderer.sendSync route and validates
 // the provider response. Observation IPC does not grant production authority.
-function registerRenderer(input) {
+async function registerRenderer(input) {
   const fs = require('fs');
   const path = require('path');
   const crypto = require('crypto');
@@ -136,7 +136,8 @@ function registerRenderer(input) {
   const filename = path.join(input.root, 'native/platform.js');
   const platform = require(filename);
   const capabilities = platform.getCapabilities();
-  return { url: location.href, capabilities, facade: require.resolve(filename),
+  const idle = await platform.sdkMethods.getSysIdleSeconds();
+  return { url: location.href, capabilities, idle, facade: require.resolve(filename),
     facadeSha256: crypto.createHash('sha256').update(fs.readFileSync(filename)).digest('hex') };
 }
 async function owner(label) {
@@ -153,8 +154,16 @@ async function owner(label) {
   state.frame = contents.mainFrame;
   assert.equal(state.frame.parent, null);
   const previous = new Set(window.listeners('show'));
+  const idleBefore = electron.powerMonitor.getSystemIdleTime();
   const registered = await bounded(contents.executeJavaScript('(' + registerRenderer.toString() + ')(' +
     JSON.stringify({ root, observe: OBSERVE, channel: CHANNEL }) + ')'), label + ' real registration');
+  const idleAfter = electron.powerMonitor.getSystemIdleTime();
+  assert.equal(registered.idle.result, 0);
+  const seconds = registered.idle.param.idleSeconds;
+  assert(Number.isInteger(seconds) && seconds >= 0, 'Idle seconds come from the real desktop');
+  // User input can reset the native clock between calls. Without a reset the
+  // renderer reply must be bracketed by the two direct native observations.
+  if (idleAfter >= idleBefore) assert(seconds >= idleBefore && seconds <= idleAfter);
   assert.equal(registered.facade, path.join(root, 'native/platform.js'));
   assert.equal(registered.facadeSha256, expectedFacadeHash);
   assert.equal(new URL(registered.url).protocol, 'file:');

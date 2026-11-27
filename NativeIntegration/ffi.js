@@ -157,7 +157,9 @@ function createLibrary(filename, definitions, library, runtime) {
     result[name] = options.async ? owned.async : owned;
   }
   if (!unloadInstalled && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-    window.addEventListener('beforeunload', stopAll);
+    // beforeunload is cancellable (the vendor hides its main window there).
+    // Only actual teardown or the confirmed core exit may retire native owners.
+    window.addEventListener('unload', stopAll);
     unloadInstalled = true;
   }
   return result;

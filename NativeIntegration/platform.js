@@ -85,16 +85,27 @@ function onMessage(_event, message) {
     }
   }
 }
-function release() {
-  if (!connection) return;
+function forgetOwner() {
   const registered = connection;
   connection = null;
   ipc.removeListener(CHANNEL, onMessage);
   shortcuts.clear();
   shortcutIds.clear();
-  // Synchronous ownership release cannot leave this renderer's shortcuts behind
-  // after teardown. Navigation/crash also revokes them in the main process.
+  return registered;
+}
+function release() {
+  if (!connection) return;
+  const registered = forgetOwner();
+  // Navigation/crash also revokes ownership in the main process.
   unpack(ipc.sendSync(CHANNEL, { owner: registered.owner, operation: 'release' }));
+}
+function prepareExit() {
+  return exitPreparation || (exitPreparation = request('process-prepare-exit').then(result => {
+    // The confirmed cleanup has already revoked this owner and removed the IPC
+    // provider. Do not send a second synchronous release during renderer unload.
+    if (connection) forgetOwner();
+    return result;
+  }));
 }
 function nativePaths() { return connect().paths; }
 function languageCatalog() {
@@ -186,6 +197,9 @@ const sdkMethods = Object.freeze({
   async getAutoStart(exePath) {
     if (exePath !== nativePaths().execPath) throw failure('EACCES', 'Autostart can only query this native application');
     return { result: 0, param: { isAutoStart: sync('autostart-get') } };
+  },
+  async getSysIdleSeconds() {
+    return { result: 0, param: { idleSeconds: sync('system-idle-time') } };
   },
   async openUrlByBrowser(url, activate = true) {
     await request('open-url', { url, activate });
@@ -392,7 +406,7 @@ Object.defineProperties(platform, {
   checkNativeUpdate: { value: (manual = false) => request('update-check', {
     manual, locale: String(renderer().langcode || renderer().navigator.language || 'en').slice(0, 32)
   }) },
-  prepareExit: { value: () => exitPreparation || (exitPreparation = request('process-prepare-exit')) },
+  prepareExit: { value: prepareExit },
   relaunch: { value: async () => {
     await request('process-relaunch');
     return renderer().appService.exitApp({ entry: 'native-platform-relaunch' });

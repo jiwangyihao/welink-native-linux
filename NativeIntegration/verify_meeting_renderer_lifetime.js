@@ -168,7 +168,7 @@ async function rendererProof(input) {
     await environmentGate.entered.promise;
     // Keep this document alive long enough to settle a real delayed environment
     // lookup after its unload handlers; main also performs an actual window close.
-    window.dispatchEvent(new Event('beforeunload'));
+    window.dispatchEvent(new Event('unload'));
     environmentGate.release.resolve();
     const error = await bounded(initializing, 'startup retired by unload');
     assert.equal(error.code, 'DISPOSED');
@@ -213,8 +213,19 @@ async function rendererProof(input) {
     await delay();
     assert.deepEqual(failures, []);
     const retainedListener = bridge.eventListener;
+    // A close request may be cancelled by the ordinary main window. Neither
+    // production listener may retire callbacks or the meeting owner beforehand.
+    const beforeCancel = { disposed: bridge.disposed, started: native.isStarted('meeting_adapter'),
+      listeners: channels.map(channel => ipc.listenerCount(channel)), lifecycle: lifecycle.slice() };
+    const cancelClose = event => event.preventDefault();
+    window.addEventListener('beforeunload', cancelClose, { once: true });
+    assert.equal(window.dispatchEvent(new Event('beforeunload', { cancelable: true })), false);
+    assert.equal(bridge.disposed, beforeCancel.disposed);
+    assert.equal(native.isStarted('meeting_adapter'), beforeCancel.started);
+    assert.deepEqual(channels.map(channel => ipc.listenerCount(channel)), beforeCancel.listeners);
+    assert.deepEqual(lifecycle, beforeCancel.lifecycle);
     // Installed last: the actual close must run both production unload handlers.
-    window.addEventListener('beforeunload', () => {
+    window.addEventListener('unload', () => {
       try {
         assert.equal(bridge.disposed, true);
         assert.equal(native.isStarted('meeting_adapter'), false);
@@ -224,7 +235,7 @@ async function rendererProof(input) {
         assert.doesNotThrow(() => retainedListener({}, envelope));
         assert.deepEqual(failures, []);
         sdk.removeNotify(1001, applicationListener);
-        ipc.send(CONTROL + '-unloaded', { actualBeforeUnload: true, lifecycle,
+        ipc.send(CONTROL + '-unloaded', { actualUnload: true, cancelledBeforeUnloadRetained: true, lifecycle,
           retainedListenerSafe: true, bridgeListenersRemoved: true });
       } catch (error) { ipc.send(CONTROL + '-unloaded', { error: String(error.stack || error) }); }
     }, { once: true });
@@ -1326,7 +1337,7 @@ async function closedBrowserRevocationProof(appRoot, origin, fixture) {
           });
         });
         service.close();
-        result.unload = await bounded(unload, 'actual renderer beforeunload');
+        result.unload = await bounded(unload, 'actual renderer unload');
       } else service.close();
       assert.deepEqual(crashes, []);
       results.push(result);
