@@ -11,6 +11,10 @@ const acorn = require(process.env.WELINK_QA_ACORN || 'acorn');
 const option = process.argv.indexOf('--app');
 assert(option >= 0 && process.argv[option + 1], 'Supply --app ASSEMBLED_APP');
 const appRoot = path.resolve(process.argv[option + 1]);
+const ordinary = fs.existsSync(path.join(appRoot, 'plugin/im/dist/static/js/common.js'));
+function fixtureBindings(values, bindings) {
+  return ordinary ? Object.fromEntries(Object.entries(values).map(([name, value]) => [bindings[name] || name, value])) : values;
+}
 const ui = process.argv.includes('--ui');
 let groups = 0;
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -44,10 +48,10 @@ async function imCases(directory) {
   const requests = [];
   let response = { result: 0, data: { msgIds: ['new'], serverTimeStamp: 9 } };
   const window = { isRedblue: false };
-  const sync = evaluate(bundle.assignment('dealSyncEmojiReplay'), {
+  const sync = evaluate(bundle.assignment('dealSyncEmojiReplay'), fixtureBindings({
     window, W: { default: n => n === 1 }, Ee: { queryConvEmojiReply: async data => { requests.push(data); return response; } },
     E: { default: Array.from }, _: { default: Set }, ze: { dealSyncReplies: async () => 'redblue' }
-  });
+  }, { Ee: 'he', E: '_', _: 'h' }));
   for (const rcType of [6, 10, 16, 18, 20, 22, 101]) {
     const result = await sync({ rcId: 'non-chat', rcType, isSyncEmojiReply: true });
     assert.deepEqual(plain(result), { rcId: 'non-chat', isSyncEmojiReply: false });
@@ -68,7 +72,7 @@ async function imCases(directory) {
   let broadcast = 0;
   const state = { session: {}, officialAccount: { detailMap: { node: { groupId: 'group', isVip: '0' } }, boxMessageMap: {}, boxRcIdMap: {} } };
   const record = { msgId: 'withdrawn', userAccount: 'node', isRead: 0 };
-  const context = {
+  const context = fixtureBindings({
     w: { info() {}, debug() {} }, l: { default: Object.keys }, u: { default: value => value },
     g: { $imState: () => state, globalDispatch: action => actions.push(action) },
     R: { getBoxRcIdByGroupId: id => id === 'group' ? 'box' : null },
@@ -77,9 +81,11 @@ async function imCases(directory) {
     E: { default: { runAndDel() {}, broadcastAllUnReadNum: () => ++broadcast } },
     I: { updateOrAddSession: value => updates.push(value) }, S: { updateSessionItem: value => updates.push(value) },
     N: { isChineseLanguage: () => false }, P: (...args) => updates.push(args)
-  };
-  const boxUpdate = bundle.one((node, text) => node.type === 'VariableDeclarator' && node.id.name === 'x' && text.includes('boxMessageMap') && text.includes('boxRcIdMap'));
-  context.x = evaluate(boxUpdate.slice(boxUpdate.indexOf('=') + 1), context);
+  }, { w: 'M', R: 'N', A: 'I', E: '_', I: 'y', S: 'E', N: 'O' });
+  if (ordinary) context.R = { globalDispatchOfficial: action => actions.push(action) };
+  const boxName = ordinary ? 'k' : 'x';
+  const boxUpdate = bundle.one((node, text) => node.type === 'VariableDeclarator' && node.id.name === boxName && text.includes('boxMessageMap') && text.includes('boxRcIdMap'));
+  context[boxName] = evaluate(boxUpdate.slice(boxUpdate.indexOf('=') + 1), context);
   const withdraw = evaluate(bundle.assignment('withdrawal'), context);
   state.officialAccount.boxMessageMap.box = [record, { msgId: 'next', senderName: 'next sender', showText: 'next text', serverSendTime: '5' }];
   state.officialAccount.boxRcIdMap.box = ['missing-session', 'other'];
@@ -128,7 +134,8 @@ async function sharingPolicyCases() {
   ];
   for (const test of cases) {
     const decisions = [], pending = [], values = new Map([['isUsgEnable', test.usg]]);
-    const store = { getStore: key => values.get(key), setStore: (key, value) => values.set(key, value) };
+    const store = { getStore: key => key === undefined ? Object.fromEntries(values) : values.get(key),
+      setStore: (key, value) => values.set(key, value) };
     const logger = { info() {}, debug() {} };
     const api = {
       setShareScreenPermission(value) { assert.equal(typeof value, 'boolean'); decisions.push(value); return Promise.resolve({ result: 0 }); },
@@ -175,7 +182,7 @@ async function linkCase(relative) {
   const opened = [];
   const deps = { openMessageLink: async value => opened.push(value), isMac: () => false,
     queryWebDefaultValue() { throw new Error('Linux attempted the Windows registry'); } };
-  const context = { process: { platform: 'linux' }, i: deps, o: deps, u: deps, n: deps, l: deps, r: deps };
+  const context = { process: { platform: 'linux' }, i: deps, o: deps, u: deps, n: deps, l: deps, r: deps, s: deps };
   await evaluate(fn, context)('https://example.invalid/location');
   assert.deepEqual(opened, ['https://example.invalid/location']);
   ++groups;
@@ -232,7 +239,7 @@ async function surfaceCases() {
       await win.webContents.executeJavaScript('document.querySelector(".missing-header").className="suit-head-win";');
       ++helpers;
     }
-    assert.equal(helpers, 37);
+    assert.equal(helpers, ordinary ? 38 : 37);
     const screenshot = process.env.WELINK_QA_SCREENSHOT;
     if (screenshot) fs.writeFileSync(screenshot, (await win.webContents.capturePage()).toPNG());
     ++groups;
@@ -247,10 +254,10 @@ async function surfaceCases() {
   await sharingPolicyCases();
   if (ui) surface = await surfaceCases();
   else {
-    for (const directory of ['pedestal/im/static/js', 'plugin/im/dist/im/static/js']) {
-      await imCases(directory); await linkCase(directory + '/6337.js');
+    for (const directory of ordinary ? ['plugin/im/dist/static/js'] : ['pedestal/im/static/js', 'plugin/im/dist/im/static/js']) {
+      await imCases(directory); await linkCase(directory + (ordinary ? '/3421.js' : '/6337.js'));
     }
-    await linkCase('plugin/im/dist/im/static/js/MessagePositionCardComp.chunk.js');
+    await linkCase((ordinary ? 'plugin/im/dist/static/js' : 'plugin/im/dist/im/static/js') + '/MessagePositionCardComp.chunk.js');
   }
   console.log(JSON.stringify({ passed: true, groups, surface, scope: 'Synthetic isolated regressions; no account or network access' }));
   if (ui) require('electron').app.exit(0);

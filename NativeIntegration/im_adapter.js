@@ -10,7 +10,7 @@ const descriptions = [null, 'MsgForwardOneByOne', 'MsgCombineAndForward',
 
 // Install before CImManager.LoadLibrary calls Startup. ffi.js owns the pinned
 // WelinkRegisterAdapterHandler callbacks; no DLL is unloaded at session stop.
-function installImAdapter({ ffiRuntime, Pedestal, appRoot }) {
+function installImAdapter({ ffiRuntime, Pedestal, appRoot, getState, moduleIds }) {
   if (process.platform !== 'linux') return null;
   if (!isMainThread) throw new Error('The IM adapter must run on the FFI owner thread');
   if (installations.has(ffiRuntime)) return installations.get(ffiRuntime);
@@ -35,6 +35,10 @@ function installImAdapter({ ffiRuntime, Pedestal, appRoot }) {
     return webpack;
   }
   function account() {
+    if (getState) {
+      const state = getState();
+      return state && state.account && state.account.uuid || '';
+    }
     const registry = globalThis.window && window.instance;
     const store = registry && registry.getInstanceNoError('imStore');
     return store && store.getState().account.uuid || '';
@@ -130,8 +134,8 @@ function installImAdapter({ ffiRuntime, Pedestal, appRoot }) {
     // builder wraps it again. Preserve this intentional double-param envelope.
     complete(context, 0, { param: { filePath: result.filePath, isExceed: result.isExceed } });
   }
-  const forwarding = createForwarder({ modules, check, complete, notify, ffiRuntime });
-  const migration = createFileMigration({ modules, check, complete, notify });
+  const forwarding = createForwarder({ modules, check, complete, notify, ffiRuntime, moduleIds });
+  const migration = createFileMigration({ modules, check, complete, notify, moduleIds });
   async function run(context) {
     try {
       check(context);

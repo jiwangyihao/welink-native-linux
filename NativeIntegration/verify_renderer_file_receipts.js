@@ -33,8 +33,14 @@ function visit(node, callback) {
 }
 
 function readModules(appRoot, directory) {
+  const ordinary = directory === 'plugin/im/dist/static/js';
+  const ids = ordinary ? {
+    33055: 493275, 73119: 941963, 29500: 138416, 36067: 858607, 33550: 923178,
+    43671: 819659, 16397: 544417, 43420: 940360, 11265: 911265, 29550: 129550,
+    42963: 807399, 21605: 621605, 18752: 730476, 97245: 144225, 88233: 503709
+  } : {};
   const modules = new Map();
-  for (const filename of ['vendors.js', 'im.js', 'common.js', '2473.js']) {
+  for (const filename of ['vendors.js', 'im.js', 'common.js', ordinary ? '2089.js' : '2473.js']) {
     const source = fs.readFileSync(path.join(appRoot, directory, filename), 'utf8');
     visit(acorn.parse(source, { ecmaVersion: 'latest' }), node => {
       if (node.type === 'Property' && node.key.type === 'Literal' &&
@@ -44,6 +50,7 @@ function readModules(appRoot, directory) {
     });
   }
   function select(id, predicate) {
+    id = ids[id] || id;
     assert.ok(modules.has(id), directory + ': missing webpack module ' + id);
     const module = modules.get(id), matches = [];
     visit(module.node, node => { if (predicate(node)) matches.push(node); });
@@ -70,7 +77,7 @@ function readModules(appRoot, directory) {
   // Instantiate only file utilities and the native loader/callback machinery,
   // never im.js's service bootstrap or the editor component/account hooks.
   for (const id of [33055, 73119, 29500, 61240, 36067, 33550, 43671, 16397,
-    43420, 11265, 29550, 42963]) include(id);
+    43420, 11265, 29550, 42963]) include(ids[id] || id);
   const method = select(18752, node => node.type === 'CallExpression' &&
     node.arguments[1] && node.arguments[1].value === 'copyFileByStream');
   const zipMethods = {};
@@ -79,11 +86,12 @@ function readModules(appRoot, directory) {
     zipMethods[name] = 'function' + source.slice(node.value.start, node.value.end);
   }
   const zip = {};
-  for (const name of ['K', 'F', 'q', 'Z', 'W', 'k']) zip[name] = binding(97245, name);
+  const zipNames = ordinary ? { K: 'Z', F: 'F', q: 'Q', Z: 'K', W: 'z', k: 'U' } : {};
+  for (const name of ['K', 'F', 'q', 'Z', 'W', 'k']) zip[name] = binding(97245, zipNames[name] || name);
   return {
-    factories,
+    factories, ids, ordinary,
     copyMethod: method.source.slice(method.node.arguments[2].start, method.node.arguments[2].end),
-    prepareScreenshot: binding(88233, 'be'), zipMethods, zip
+    prepareScreenshot: binding(88233, ordinary ? 'ke' : 'be'), zipMethods, zip
   };
 }
 
@@ -167,9 +175,10 @@ async function rendererProof(input) {
     webpack.d(getter, { a: getter });
     return getter;
   };
+  const load = id => webpack(input.ids[id] || id);
   const native = window.require(input.native);
-  const NativeTools = webpack(73119).default;
-  const FFICallback = webpack(29500).default;
+  const NativeTools = load(73119).default;
+  const FFICallback = load(29500).default;
   let callback;
   const tools = new NativeTools(text => {
     const reply = JSON.parse(text);
@@ -177,8 +186,8 @@ async function rendererProof(input) {
   });
   callback = new FFICallback(tools);
   const service = { tools, ffiCallback: callback, logger };
-  const createCopyMethod = new Function('d', 'return function(){return (' + input.copyMethod + ');};');
-  const copyByStream = createCopyMethod({ default: webpack(61240) }).call(service);
+  const createCopyMethod = new Function(input.ordinary ? 'o' : 'd', 'return function(){return (' + input.copyMethod + ');};');
+  const copyByStream = createCopyMethod({ default: load(61240) }).call(service);
   const nativeReplies = [];
   let alterReceipt = null;
   service.copyFileByStream = async args => {
@@ -194,7 +203,7 @@ async function rendererProof(input) {
       return alterReceipt ? alterReceipt(reply) : reply;
     } finally { window.clearTimeout(timer); }
   };
-  const registry = webpack(36067).default;
+  const registry = load(36067).default;
   registry.setInstance('nativetoolService', service);
   registry.setInstance('PathUseCase', {
     getPathByFileName(name) {
@@ -202,14 +211,14 @@ async function rendererProof(input) {
       return filename => path.join(input.screenshots, filename);
     }
   });
-  const helper = webpack(33055);
-  const fsExtra = webpack(21605);
-  const prepare = new Function('H', 'V', 'P', 'ce', 'return (' + input.prepareScreenshot + ');')(
-    webpack(33550), webpack(43671), helper, fs);
+  const helper = load(33055), copyFile = input.ordinary ? helper.copyFileOrThrow : helper.copyFile;
+  const fsExtra = load(21605);
+  const prepare = new Function(...(input.ordinary ? ['x', 'V', 'b', 'me'] : ['H', 'V', 'P', 'ce']),
+    'return (' + input.prepareScreenshot + ');')(load(33550), load(43671), helper, fs);
   const zipCalls = [];
   let archiveCase;
   for (const [name, source] of Object.entries(input.zipMethods)) {
-    const method = new Function('d', 'return (' + source + ');')({ default: webpack(61240) });
+    const method = new Function(input.ordinary ? 'o' : 'd', 'return (' + source + ');')({ default: load(61240) });
     service[name] = async args => {
       let timer;
       try {
@@ -255,8 +264,8 @@ async function rendererProof(input) {
   });
   async function archiveCases() {
     const outcomes = [];
-    const constants = webpack(43420);
-    const config = new Function('t', 'U', 'return (' + input.zip.k + ');')({}, 60);
+    const constants = load(43420);
+    const config = new Function('t', input.ordinary ? 'k' : 'U', 'return (' + input.zip.k + ');')({}, 60);
     for (const fixture of input.archives) {
       const filePath = path.join(input.root, fixture.file);
       const before = zipCalls.length;
@@ -265,13 +274,16 @@ async function rendererProof(input) {
         sink: filePath + '.jsonl', ids: new Set(), insertions: 0, sinkErrors: [] };
       fs.writeFileSync(archiveCase.sink, '');
       const timers = [], sleeps = [], progress = [], states = [], removed = [], normalized = [];
-      const remove = new Function('l', 'E', 'M', 'L', 'handleLocalPath', 'return (' + input.zip.W + ');')(
-        { default: webpack(61240) }, { default: webpack(42963).default }, { default: fsExtra }, logger, value => value);
-      const saveZipData = new Function('b', 'p', 'f', 'u', 'L', 's', 'w', 'o', 'k', 'V', 'j', 'T', 'W',
-        'let P;const F=(' + input.zip.F + '),q=(' + input.zip.q + '),Z=(' + input.zip.Z + ');return (' + input.zip.K + ');')(
-        { default: webpack(16397).default }, constants,
+      const remove = new Function(...(input.ordinary ? ['l', '_', 'M', 'D', 'handleLocalPath'] : ['l', 'E', 'M', 'L', 'handleLocalPath']),
+        'return (' + input.zip.W + ');')({ default: load(61240) }, { default: load(42963).default }, { default: fsExtra }, logger, value => value);
+      const zipParameters = input.ordinary ? ['w', 'p', 'f', 'u', 'D', 's', 'R', 'o', 'U', 'Y', '$', 'S', 'z'] :
+        ['b', 'p', 'f', 'u', 'L', 's', 'w', 'o', 'k', 'V', 'j', 'T', 'W'];
+      const zipLocals = input.ordinary ? 'let L;const F=(' + input.zip.F + '),Q=(' + input.zip.q + '),K=(' + input.zip.Z + ');' :
+        'let P;const F=(' + input.zip.F + '),q=(' + input.zip.q + '),Z=(' + input.zip.Z + ');';
+      const saveZipData = new Function(...zipParameters, zipLocals + 'return (' + input.zip.K + ');')(
+        { default: load(16397).default }, constants,
         { $imState: () => ({ messageSync: { isShow: !!fixture.shown } }) },
-        { default: webpack(29550) }, logger, { default: webpack(11265) },
+        { default: load(29550) }, logger, { default: load(11265) },
         // Deterministic animation clock only; native dispatch uses real timers.
         { sleep: async delay => { sleeps.push(delay); } },
         { default: (fn, delay, ...args) => { timers.push({ fn, delay, args }); return timers.length; } },
@@ -334,7 +346,7 @@ async function rendererProof(input) {
     const missing = path.join(input.root, 'nonexistent-source.png');
     const missingDest = path.join(input.root, 'nonexistent-target.png');
     let failedCopy;
-    await assert.rejects(helper.copyFile(missing, missingDest), error => {
+    await assert.rejects(copyFile(missing, missingDest), error => {
       failedCopy = error;
       assert.equal(error.cause.code, 'ENOENT', 'Keep the actual fs-extra failure');
       assert.equal(error.nativeResponse.result, 1, 'Keep the actual native failure receipt');
@@ -356,7 +368,7 @@ async function rendererProof(input) {
     const source = path.join(input.root, 'normal.png');
     const destination = path.join(input.root, 'normal-copy.png');
     fs.writeFileSync(source, content);
-    await helper.copyFile(source, destination);
+    await copyFile(source, destination);
     assert.deepEqual(fs.readFileSync(destination), content);
     assert.equal(await prepare(source), path.join(input.screenshots, 'normal.png'));
     assert.deepEqual(fs.readFileSync(path.join(input.screenshots, 'normal.png')), content);
@@ -383,7 +395,7 @@ async function rendererProof(input) {
       { result: null }, { result: false }, { result: '0' }, { result: 1, resultDes: 'native failure detail' }, { result: -1 }];
     for (const receipt of invalidReceipts) {
       alterReceipt = () => receipt;
-      await assert.rejects(helper.copyFile(missing, missingDest), error => {
+      await assert.rejects(copyFile(missing, missingDest), error => {
         assert.equal(error.cause.code, 'ENOENT');
         assert.equal(error.nativeResponse, receipt);
         assert.equal(fs.existsSync(missingDest), false);
@@ -392,7 +404,7 @@ async function rendererProof(input) {
     }
     const rejected = new Error('native transport rejection');
     alterReceipt = () => { throw rejected; };
-    await assert.rejects(helper.copyFile(missing, missingDest), error => error === rejected);
+    await assert.rejects(copyFile(missing, missingDest), error => error === rejected);
     alterReceipt = null;
     assert.ok(logs.some(entry => entry.level === 'error' && entry.args[0] === primaryFailure));
     const archives = await archiveCases();
@@ -416,7 +428,9 @@ async function rendererProof(input) {
   const results = [];
   const inputs = [];
   try {
-    for (const [index, directory] of ['pedestal/im/static/js', 'plugin/im/dist/im/static/js'].entries()) {
+    const directories = fs.existsSync(path.join(appRoot, 'plugin/im/dist/static/js/common.js')) ? ['plugin/im/dist/static/js'] :
+      ['pedestal/im/static/js', 'plugin/im/dist/im/static/js'];
+    for (const [index, directory] of directories.entries()) {
       const fixture = path.join(root, String(index));
       fs.mkdirSync(fixture);
       for (const name of ['screenshots', 'logs']) fs.mkdirSync(path.join(fixture, name));

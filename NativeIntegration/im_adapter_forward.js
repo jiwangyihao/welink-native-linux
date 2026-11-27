@@ -16,7 +16,12 @@ function requireSuccess(response, operation) {
   return response;
 }
 
-function createForwarder({ modules, check, complete, notify, ffiRuntime }) {
+function createForwarder({ modules, check, complete, notify, ffiRuntime, moduleIds = {
+  registry: 36067, state: 83691, convert: 2891, constants: 54589, storage: 51936,
+  ui: 43420, content: 66704, helpers: 4096, parse: 22644, paths: 43671,
+  send: 31117, messagePolicy: 27646, messageCard: 91202, names: 5722,
+  ids: 67810, html: 71989, escape: 49758, sensitive: 96464, events: 41512
+} }) {
   let offlineGeneration = 0;
   const offlineWaiters = new Set();
   if (ffiRuntime) {
@@ -37,24 +42,24 @@ function createForwarder({ modules, check, complete, notify, ffiRuntime }) {
   function vendor(context) {
     check(context);
     const requireModule = modules();
-    const registry = requireModule(36067).default;
-    const state = requireModule(83691).$imState();
+    const registry = requireModule(moduleIds.registry).default;
+    const state = requireModule(moduleIds.state).$imState();
     const account = state.account.uuid;
     const sqlite = registry.getInstance('sqliteService');
     if (!account || context.account !== account || sqlite.currentAccount !== account) {
       throw adapterError('The account SQLite service is not initialized');
     }
     return { registry, state, account, db: registry.getInstance('tupSqlite'),
-      im: registry.getInstance('tupIm'), convert: requireModule(2891),
-      constants: requireModule(54589), storage: requireModule(51936), ui: requireModule(43420),
-      content: requireModule(66704).default, helpers: requireModule(4096),
-      parse: requireModule(22644), paths: requireModule(43671),
-      send: requireModule(31117), messagePolicy: requireModule(27646),
-      messageCard: requireModule(91202).default, names: requireModule(5722),
-      ids: requireModule(67810), html: requireModule(71989), escape: requireModule(49758),
-      sensitive: requireModule(96464), media: registry.getInstance('mediaService'),
+      im: registry.getInstance('tupIm'), convert: requireModule(moduleIds.convert),
+      constants: requireModule(moduleIds.constants), storage: requireModule(moduleIds.storage), ui: requireModule(moduleIds.ui),
+      content: requireModule(moduleIds.content).default, helpers: requireModule(moduleIds.helpers),
+      parse: requireModule(moduleIds.parse), paths: requireModule(moduleIds.paths),
+      send: requireModule(moduleIds.send), messagePolicy: requireModule(moduleIds.messagePolicy),
+      messageCard: requireModule(moduleIds.messageCard).default, names: requireModule(moduleIds.names),
+      ids: requireModule(moduleIds.ids), html: requireModule(moduleIds.html), escape: requireModule(moduleIds.escape),
+      sensitive: requireModule(moduleIds.sensitive), media: registry.getInstance('mediaService'),
       offlineService: registry.getInstance('offlineFileService'),
-      offline: registry.getInstance('tupOfflineFile'), events: requireModule(41512).default };
+      offline: registry.getInstance('tupOfflineFile'), events: requireModule(moduleIds.events).default };
   }
   async function sql(context, operation) {
     check(context);

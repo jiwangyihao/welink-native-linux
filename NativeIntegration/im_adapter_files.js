@@ -10,7 +10,7 @@ const fsp = fs.promises;
 const IMAGE_DIRECTORIES = ['Audio', 'botAvatar', 'FormImage', 'headImage',
   'originalImgfiles', 'qrCodeImage', 'ScreenShot'];
 
-function createFileMigration({ modules, check, complete, notify }) {
+function createFileMigration({ modules, check, complete, notify, moduleIds = { registry: 36067, constants: 54589 } }) {
   let active = null;
 
   function progress(context, param) {
@@ -64,7 +64,7 @@ function createFileMigration({ modules, check, complete, notify }) {
   async function selectDownloadedFiles(job, entries) {
     guard(job);
     const load = modules();
-    const registry = load(36067).default;
+    const registry = load(moduleIds.registry).default;
     const sqlite = registry.getInstance('sqliteService');
     if (sqlite.currentAccount !== job.context.account) throw adapterError('The account SQLite service is not initialized');
     const db = registry.getInstance('tupSqlite');
@@ -84,7 +84,7 @@ function createFileMigration({ modules, check, complete, notify }) {
       for (const row of rows) {
         if (typeof row.showtext !== 'string') continue;
         selected.add(row.showtext);
-        if (row.mediatype === load(54589).CHATCONTENTTYPE.VIDEO) selected.add(`${row.showtext}.png`);
+        if (row.mediatype === load(moduleIds.constants).CHATCONTENTTYPE.VIDEO) selected.add(`${row.showtext}.png`);
       }
     }
     return entries.filter(entry => selected.has(path.basename(entry.source)));

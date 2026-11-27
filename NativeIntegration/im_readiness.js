@@ -3,7 +3,7 @@
 // Promise-level admission gate for the service renderer. BuildAndSend and SendMsg
 // remain synchronous; a queued operation is invoked once, only after tupConfig.init
 // has checked the real LoadLibrary/Startup result. Admitted work is never replayed.
-function createImReadiness({ window, makePromise }) {
+function createImReadiness({ window, makePromise, getStore = () => window.instance.getInstanceNoError('imStore') }) {
   let initialization = null;
   let stopped = null;
   let boundRuntime = null;
@@ -17,7 +17,7 @@ function createImReadiness({ window, makePromise }) {
 
   function account() {
     if (!window.store) return '';
-    const store = window.instance.getInstanceNoError('imStore');
+    const store = getStore();
     const state = store && store.getState();
     return state && state.account && state.account.uuid || '';
   }

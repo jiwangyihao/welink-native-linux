@@ -27,6 +27,16 @@ assert.ok(app, '--app requires an assembled resources/app directory');
 assert.ok(['legacy', 'fixed'].includes(expected), '--expect must be legacy or fixed');
 assert.ok(only === undefined || only === 'ambiguity', '--only supports ambiguity');
 assert.ok(!only || expected === 'fixed', '--only ambiguity requires --expect fixed');
+const ordinary = fs.existsSync(path.join(app, 'plugin/im/dist/static/js/common.js'));
+const ids = ordinary ? {
+  reducer: 804622, immer: 389407, clone: 700959, directory: 746775, outer: 905098,
+  workDirectory: 872665, consumer: 545552, state: 54247, status: 673190,
+  constants: 877297, names: 978046, batch: 314571, project: 39373, retry: 35223
+} : {
+  reducer: 47994, immer: 41261, clone: 52987, directory: 43875, outer: 7169,
+  workDirectory: 78205, consumer: 93444, state: 83691, status: 40754,
+  constants: 54589, names: 5722, batch: 86647, project: 99202, retry: 35046
+};
 const clone = value => JSON.parse(JSON.stringify(value));
 function visit(node, callback) {
   if (!node || typeof node.type !== 'string') return;
@@ -56,7 +66,19 @@ function bundle(relative) {
         return source.slice(match.start, match.end);
       },
       value(name) { return this.find('VariableDeclarator', name).slice(name.length + 1); },
-      function(name) { return this.find('FunctionDeclaration', name); }
+      function(name) { return this.find('FunctionDeclaration', name); },
+      declarations() { return node.body.body.filter(child => child.type === 'FunctionDeclaration')
+        .map(child => source.slice(child.start, child.end)).join('\n'); },
+      exported(name) {
+        const matches = [];
+        visit(node, child => {
+          if (child.type === 'AssignmentExpression' && child.left.type === 'MemberExpression' &&
+              child.left.object.name === 'exports' && child.left.property.name === name &&
+              child.right.type === 'CallExpression') matches.push(child.right);
+        });
+        assert.equal(matches.length, 1, relative + ': unique exported ' + name);
+        return source.slice(matches[0].start, matches[0].end);
+      }
     };
   };
 }
@@ -71,6 +93,12 @@ const helpers = {
   8628: value => value.includes, 29544: Object.assign,
   271: (object, key, value) => Object.defineProperty(object, key, { value, enumerable: true, configurable: true, writable: true })
 };
+if (ordinary) Object.assign(helpers, {
+  114881: helpers[14881], 348079: helpers[48079], 286226: helpers[86226],
+  196319: helpers[96319], 271426: helpers[71426], 318979: helpers[18979],
+  349763: helpers[49763], 159261: helpers[59261], 129550: helpers[29550],
+  308628: helpers[8628], 729544: helpers[29544], 200271: helpers[271]
+});
 function factory(module, dependencies, window) {
   const exports = {};
   run(module.text, { window, isNullOrEmpty: empty, handleAccountPrint: () => '[masked]' })(
@@ -84,7 +112,8 @@ function factory(module, dependencies, window) {
 function projectProvider(module) {
   return run('(' + module.value('dealContactList') + ')', {
     window: { contactCoreCommon: { isSelfAccount: () => false } },
-    isNullOrEmpty: empty, _objectSpread: Object.assign
+    isNullOrEmpty: empty, _objectSpread: Object.assign,
+    contactState: () => ({ common: { remarkListMap: { 'fixture-account-a': 'fixture-secret-remark' } } })
   });
 }
 function retryProvider(module, records) {
@@ -98,10 +127,11 @@ function retryProvider(module, records) {
     assert.equal(method, 'fixture://canonical-contact-detail');
     return records.filter(row => payload.list.includes(row.account.toLowerCase()));
   } };
-  const declarations = ['_regeneratorRuntime', 'asyncGeneratorStep', '_asyncToGenerator']
+  const declarations = ordinary ? module.declarations() : ['_regeneratorRuntime', 'asyncGeneratorStep', '_asyncToGenerator']
     .map(name => module.function(name)).join('\n');
-  const query = run(declarations + '\n(' + module.value('getContactByNewWorkId') + ')', {
+  const query = run(declarations + '\n(' + (ordinary ? module.exported('getContactByNewWorkId') : module.value('getContactByNewWorkId')) + ')', {
     isNullOrEmpty: empty, Pedestal, logger: { info() {} },
+    _enumApi: { API_PC_CONTACT: { CNO_140: { DEFINE: 'fixture://canonical-contact-detail' } } },
     _commonFile_logic_enumApi__WEBPACK_IMPORTED_MODULE_8__: { mw: { CNO_140: { DEFINE: 'fixture://canonical-contact-detail' } } }
   });
   return { query, calls };
@@ -121,19 +151,19 @@ function environment(common, reducers, settings = {}) {
       return handlers.outer(payload);
     } } };
   // Execute the actual reducer against a synthetic mutable draft; no renderer/IPC exists.
-  const reducer = factory(reducers(47994), { 41261: { produce: callback => callback }, 52987: { deepClone: clone } }, window).default;
+  const reducer = factory(reducers(ids.reducer), { [ids.immer]: { produce: callback => callback }, [ids.clone]: { deepClone: clone } }, window).default;
   const store = { $imState: () => state, globalDispatch(action) {
     writes.push(clone(action));
     state.user = reducer(state.user, action);
   } };
-  const directory = factory(common(43875), { 7169: { getOuterCropName: () => true } }, window);
-  const workDirectory = factory(common(78205), {}, window);
-  const consumer = factory(common(93444), {
-    83691: store, 43875: directory, 78205: workDirectory,
-    40754: { updateUserStatus: value => statuses.push(value) },
-    54589: { USERSTATE: { ONLINE: 1 } },
-    5722: { isRobotUser: row => row.fixtureRobot === true },
-    86647: { splitByNum(list, size) { const result = []; for (let index = 0; index < list.length; index += size) result.push(list.slice(index, index + size)); return result; } }
+  const directory = factory(common(ids.directory), { [ids.outer]: { getOuterCropName: () => true } }, window);
+  const workDirectory = factory(common(ids.workDirectory), {}, window);
+  const consumer = factory(common(ids.consumer), {
+    [ids.state]: store, [ids.directory]: directory, [ids.workDirectory]: workDirectory,
+    [ids.status]: { updateUserStatus: value => statuses.push(value) },
+    [ids.constants]: { USERSTATE: { ONLINE: 1 } },
+    [ids.names]: { isRobotUser: row => row.fixtureRobot === true },
+    [ids.batch]: { splitByNum(list, size) { const result = []; for (let index = 0; index < list.length; index += size) result.push(list.slice(index, index + size)); return result; } }
   }, window).default;
   return { consumer, state, handlers, records, calls, writes, statuses, window };
 }
@@ -188,9 +218,9 @@ async function ambiguityCases(common, reducers) {
   ++groups;
 }
 async function cases(directory, contactRelative) {
-  const common = bundle(directory + '/common.js'), reducers = bundle(directory + '/1511.js');
+  const common = bundle(directory + '/common.js'), reducers = ordinary ? common : bundle(directory + '/1511.js');
   if (only === 'ambiguity') { await ambiguityCases(common, reducers); return; }
-  const contact = bundle(contactRelative), project = projectProvider(contact(99202));
+  const contact = bundle(contactRelative), project = projectProvider(contact(ids.project));
   const first = { account: 'fixture-account-a', name: 'fixture-name-a', foreign_name: 'fixture-name-en', email: 'fixture-mail', nick_name: 'fixture-secret-remark' };
   const second = { account: 'fixture-account-b', name: 'fixture-name-b' };
   const list = [first.account, 'fixture-account-unresolved', first.account, second.account];
@@ -264,7 +294,7 @@ async function cases(directory, contactRelative) {
   ++groups;
 
   const canonical = { account: 'ncanonical', workId: '217', name: 'fixture-name-work' };
-  const retry = retryProvider(contact(35046), [canonical]);
+  const retry = retryProvider(contact(ids.retry), [canonical]);
   const work = environment(common, reducers, { redblue: true, retry: payload => retry.query(payload) });
   const workResult = await work.consumer.getUsersDetail({ userIds: ['n217', 'prefix_217', 'n217', 'missing'], shouldReturn: true, isSaveStore: false, isRetryWordId: true });
   assert.deepEqual(clone(workResult).map(row => row.account), ['ncanonical', 'ncanonical', 'ncanonical']);
@@ -349,7 +379,10 @@ async function cases(directory, contactRelative) {
   privateFree(large); ++groups;
 }
 (async () => {
-  await cases('pedestal/im/static/js', 'pedestal/contact/js/contact.js');
-  await cases('plugin/im/dist/im/static/js', 'plugin/contact/dist/contact/js/contact.js');
-  console.log(JSON.stringify({ result: 'passed', expected, only, groups, scope: 'actual IM adapters/consumer/reducer and contact projections in both bundle copies; synthetic data only; no network/profile access' }));
+  if (ordinary) await cases('plugin/im/dist/static/js', 'plugin/contact/dist/js/994.chunk.js');
+  else {
+    await cases('pedestal/im/static/js', 'pedestal/contact/js/contact.js');
+    await cases('plugin/im/dist/im/static/js', 'plugin/contact/dist/contact/js/contact.js');
+  }
+  console.log(JSON.stringify({ result: 'passed', expected, only, groups, product: ordinary ? 'welink' : 'hit', scope: 'actual shipped IM adapters/consumer/reducer and contact projections; synthetic data only; no network/profile access' }));
 })().catch(error => { console.error(error.stack || error); process.exitCode = 1; });

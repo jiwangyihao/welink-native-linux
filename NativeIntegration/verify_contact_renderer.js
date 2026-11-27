@@ -40,8 +40,29 @@ function checkImage(appRoot) {
   }
   for (const notice of ['licenses/json-c/COPYING', 'licenses/sqlite3mc/LICENSE', 'licenses/sqlite3mc/NOTICES',
     'provenance/native-deps.packages.json']) assert.ok(fs.statSync(path.join(nativeRoot, notice)).isFile(), notice);
-  const config = fs.readFileSync(path.join(appRoot, 'pedestal/config.json'), 'utf8');
-  assert.ok(!config.includes('method://contact/syncGabZipFile'), 'Disabled ZIP registration must not ship on Linux');
+  if (fs.existsSync(path.join(appRoot, 'plugin/contact/dist/js/994.chunk.js'))) {
+    // Ordinary contact is a federated plugin, not pedestal/config.json. Execute
+    // its actual conditional registration, without invoking account services.
+    const source = fs.readFileSync(path.join(appRoot, 'plugin/contact/dist/js/994.chunk.js'), 'utf8');
+    const acorn = require(process.env.WELINK_TEST_ACORN || 'acorn'), candidates = [];
+    function visit(node) {
+      if (!node || !node.type) return;
+      if (node.type === 'ConditionalExpression' && node.alternate.type === 'ObjectExpression' &&
+          node.alternate.properties.some(property => property.key?.value === 'method://contact/syncGabZipFile')) candidates.push(node);
+      for (const value of Object.values(node)) {
+        if (Array.isArray(value)) value.forEach(visit);
+        else if (value && typeof value === 'object') visit(value);
+      }
+    }
+    visit(acorn.parse(source, { ecmaVersion: 'latest' }));
+    assert.equal(candidates.length, 1);
+    const node = candidates[0], registration = new Function('process', 'return (' + source.slice(node.start, node.end) + ');');
+    assert.deepEqual(Object.keys(registration({ platform: 'linux' })), []);
+    assert.equal(typeof registration({ platform: 'win32' })['method://contact/syncGabZipFile'], 'function');
+  } else {
+    const config = fs.readFileSync(path.join(appRoot, 'pedestal/config.json'), 'utf8');
+    assert.ok(!config.includes('method://contact/syncGabZipFile'), 'Disabled ZIP registration must not ship on Linux');
+  }
 }
 
 async function rendererProof(input) {
@@ -94,10 +115,12 @@ async function rendererProof(input) {
   const end = source.indexOf('\n}', begin);
   assert.ok(end > begin, 'Expected the complete readable loader function');
   const factory = new Function('window', 'process', 'path', 'contactPath', 'logger', 'Pedestal',
-    '_commonFile_logic_publicFunc__WEBPACK_IMPORTED_MODULE_0__',
+    input.ordinary ? '_publicFunc' : '_commonFile_logic_publicFunc__WEBPACK_IMPORTED_MODULE_0__',
     '"use strict";let tupLib=null;return (' + source.slice(begin, end + 2) + ');');
-  const load = factory(window, process, path, 'contact_sqlite_plugin.dll', console,
-    { logRootPath: input.logs }, { bz: () => Promise.resolve({ ffiPath: input.ffi }) });
+  const environment = () => Promise.resolve({ ffiPath: input.ffi });
+  const load = factory(window, input.ordinary ? { platform: process.platform, resourcesPath: path.dirname(input.appRoot) } : process,
+    path, 'contact_sqlite_plugin.dll', console, { logRootPath: input.logs },
+    input.ordinary ? { getEnvInfo: environment } : { bz: environment });
   let lib;
   function rpc(cmd, param) {
     const sno = ++serial;
@@ -238,6 +261,8 @@ async function rendererProof(input) {
   const nativeRoot = imageApp ? path.join(imageApp, 'native') : __dirname;
   const ffiRoot = imageApp ? path.join(imageApp, 'libraries/node_extends/node-ffi') : path.resolve(__dirname, '../NativeBuild/ffi/output');
   const bundleRoot = imageApp || path.join(__dirname, 'app-overrides');
+  const ordinary = fs.existsSync(path.join(bundleRoot, 'plugin/contact/dist/js/994.chunk.js'));
+  const loaders = ordinary ? ['plugin/contact/dist/js/994.chunk.js'] : LOADERS;
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'welink-contact-renderer-'));
   for (const directory of ['runtime', 'fixture', 'fixture/pedestal', 'kmc', 'logs']) fs.mkdirSync(path.join(root, directory));
   fs.symlinkSync(nativeRoot, path.join(root, 'fixture/native'), 'dir');
@@ -249,10 +274,11 @@ async function rendererProof(input) {
   const results = [];
   try {
     await window.loadURL('data:text/html,<body>Real contact renderer ABI verification</body>');
-    for (const [index, relative] of LOADERS.entries()) {
+    for (const [index, relative] of loaders.entries()) {
       const database = path.join(root, 'database-' + index);
       fs.mkdirSync(database);
       const input = {
+        ordinary, appRoot: bundleRoot,
         active: ACTIVE, bundle: path.join(bundleRoot, relative), native: path.join(nativeRoot, 'ffi.js'),
         ffi: path.join(ffiRoot, 'ffi-napi'), ref: path.join(ffiRoot, 'node_modules/ref-napi'),
         pedestal: path.join(root, 'fixture/pedestal'), logs: path.join(root, 'logs'),

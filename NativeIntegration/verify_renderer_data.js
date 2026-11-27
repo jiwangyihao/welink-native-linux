@@ -12,6 +12,30 @@ const acorn = require(process.env.WELINK_TEST_ACORN || 'acorn');
 const option = process.argv.indexOf('--app');
 assert.ok(option >= 0 && process.argv[option + 1], '--app requires an assembled resources/app directory');
 const app = path.resolve(process.argv[option + 1]);
+const ordinary = fs.existsSync(path.join(app, 'plugin/im/dist/static/js/common.js'));
+// Select actual pinned factories; the executable source is never rewritten.
+const moduleIds = ordinary ? {
+  63711: 163711, 98153: 35638, 83691: 54247, 19398: 24250, 27219: 684455,
+  87951: 969699, 77174: 240506, 43649: 183885, 42991: 734003, 25007: 246427,
+  77594: 64976, 85975: 1908, 84196: 284196, 96119: 224819, 7509: 233561,
+  36067: 858607, 94161: 324389, 98924: 894008, 91977: 949053, 33356: 726376,
+  16274: 636862, 62285: 668697, 58950: 304770, 9905: 71669
+} : {};
+const bindings = {
+  avatar: { Ii: 'Ci', Ti: 'yi', Oi: 'wi' },
+  groupRoute: { d: 'm', Jt: 'ln', $e: 'Ye' },
+  groupFull: { _: 'h', v: 'b', h: 'v', r: 'a', I: 'y', C: 'T', q: 'K' },
+  groupDelta: { We: 'Ve', V: 'j', Qe: '$e', Ie: 'be', $e: 'Ye', pt: 'Et' },
+  emoji: { k: 'U', C: 'T', O: 'A', y: 'C', Z: 'Q', h: 'v', _: 'h', S: 'E', Y: 'j', j: '$', Q: 'W' },
+  login: { E: '_', de: 'fe', De: 'ke', j: 'V', Q: 'z', F: 'B', ne: 'ie', ve: 'Te', we: 'De',
+    ke: 'tt', H: 'j', k: 'F', O: 'I', Ie: 'Ce', y: 'A', I: 'y', Ne: 'Re', h: 'v', he: 'be',
+    fe: 'ge', Me: 'xe', _: 'h', S: 'E', Be: 'at', He: 'it', A: 'w', $: 'W', M: 'D', ge: '_e', te: 're' }
+};
+function bind(scope, values) {
+  if (!ordinary) return values;
+  return Object.fromEntries(Object.entries(values).map(([name, value]) => [bindings[scope][name] || name, value]));
+}
+function runBound(scope, text, globals) { return run(text, bind(scope, globals)); }
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'welink-renderer-data-'));
 let cases = 0;
 function ok() { ++cases; }
@@ -32,6 +56,7 @@ function bundle(relative) {
         /FunctionExpression$/.test(node.value.type)) modules.set(node.key.value, source.slice(node.value.start, node.value.end));
   });
   return id => {
+    id = moduleIds[id] || id;
     assert.ok(modules.has(id), relative + ': missing webpack module ' + id);
     const text = '(' + modules.get(id) + ')';
     const tree = acorn.parse(text, { ecmaVersion: 'latest' }).body[0].expression;
@@ -44,7 +69,16 @@ function bundle(relative) {
         return text.slice(matches[0].start, matches[0].end);
       },
       function(name) { return this.find(node => node.type === 'FunctionDeclaration' && node.id.name === name); },
-      value(name) { return this.find(node => node.type === 'VariableDeclarator' && node.id.name === name).slice(name.length + 1); },
+      value(name) {
+        const matches = [];
+        visit(tree, node => {
+          if (node.type === 'VariableDeclarator' && node.id.name === name) matches.push(node.init);
+          else if (node.type === 'AssignmentExpression' && node.left.type === 'MemberExpression' &&
+              node.left.object.name === 'exports' && node.left.property.name === name && node.right.type === 'CallExpression') matches.push(node.right);
+        });
+        assert.ok(matches.length, relative + ': actual binding ' + name);
+        return text.slice(matches[0].start, matches[0].end);
+      },
       assignment(name) {
         const assignment = this.find(node => node.type === 'AssignmentExpression' && node.left.type === 'MemberExpression' &&
           !node.left.computed && node.left.property.name === name && /FunctionExpression$/.test(node.right.type));
@@ -60,13 +94,14 @@ function logger() {
 }
 function factory(module, dependencies, window) {
   const exports = {};
+  dependencies = Object.fromEntries(Object.entries(dependencies).map(([id, value]) => [moduleIds[id] || id, value]));
   const requireModule = id => {
     if (id === 53930) return Object.defineProperty;
-    if (id === 14881) return value => value && value.__esModule ? value : { default: value };
+    if (id === (ordinary ? 114881 : 14881)) return value => value && value.__esModule ? value : { default: value };
     assert.ok(Object.hasOwn(dependencies, id), 'unexpected dependency ' + id);
     return dependencies[id];
   };
-  run(module.text, { window })( {}, exports, requireModule );
+  run(module.text, { window, process: { platform: 'linux' } })( {}, exports, requireModule );
   return exports;
 }
 function store(initial) {
@@ -84,11 +119,11 @@ function store(initial) {
   };
 }
 async function imCases(directory) {
-  const common = bundle(directory + '/common.js'), init = bundle(directory + '/7326.js'), entry = bundle(directory + '/im.js');
+  const common = bundle(directory + '/common.js'), init = ordinary ? common : bundle(directory + '/7326.js'), entry = bundle(directory + '/im.js');
   const log = logger();
   const cache = fs.mkdtempSync(path.join(temp, 'suit-avatar-')) + path.sep;
   const pendingAvatars = {}, stat = run(common(63711).value('s'), { i: () => fs });
-  const lookup = run('(' + common(98153).function('wi') + ')',
+  const lookup = runBound('avatar', '(' + common(98153).function(ordinary ? 'Di' : 'wi') + ')',
     { Ii: cache, Ti: { q5: stat }, Oi: pendingAvatars, c: () => log });
   const avatar = cache + 'cached_timestamp_0.png';
   fs.writeFileSync(avatar, 'cached fixture');
@@ -137,11 +172,11 @@ async function imCases(directory) {
   // Execute the actual grouping decision and full-sync implementation, not a rewritten predicate.
   const recent = common(87951);
   const route = recent.find(node => node.type === 'ConditionalExpression' && node.consequent.type === 'AwaitExpression' &&
-    node.consequent.argument.type === 'CallExpression' && node.consequent.argument.callee.name === 'Jt');
+    node.consequent.argument.type === 'CallExpression' && node.consequent.argument.callee.name === (ordinary ? 'ln' : 'Jt'));
   const full = common(77174).assignment('initSessionGroup');
   const groupLog = logger(), saved = [], groups = [];
   let groupResponse = { result: 0, conversationGroups: [], serverTime: 'server-full-cursor' }, groupError;
-  const fullSync = run('(' + full + ')', {
+  const fullSync = runBound('groupFull', '(' + full + ')', {
     _: { async getConversationGrouping() { if (groupError) throw groupError; return groupResponse; } },
     v: { globalDispatch(action) { groups.push(action); } }, h: { SESSION_GROUP_TYPE: { CUSTOM: 1 }, SESSION_GROUP_SYNC_TIME: 'group-cursor' },
     i: { default: () => Array.prototype.values }, r: { default: () => Array.prototype.filter }, d: { default: () => Array.prototype.includes },
@@ -151,13 +186,13 @@ async function imCases(directory) {
   });
   for (const cursor of [undefined, null, '', 0, '0']) {
     let incremental = false;
-    await run('(async()=>(' + route + '))()', { d: cursor, Jt: async () => { incremental = true; }, $e: { initSessionGroup: fullSync } });
+    await runBound('groupRoute', '(async()=>(' + route + '))()', { d: cursor, Jt: async () => { incremental = true; }, $e: { initSessionGroup: fullSync } });
     assert.equal(incremental, false); assert.equal(saved.at(-1).value, 'server-full-cursor');
   }
   for (const cursor of ['1700000000000', 1700000000000, 'bad-server-cursor']) {
     let received;
     const count = saved.length;
-    await run('(async()=>(' + route + '))()', { d: cursor, Jt: async value => { received = value; }, $e: { initSessionGroup: fullSync } });
+    await runBound('groupRoute', '(async()=>(' + route + '))()', { d: cursor, Jt: async value => { received = value; }, $e: { initSessionGroup: fullSync } });
     assert.equal(received, cursor); assert.equal(saved.length, count);
   }
   groupResponse = { result: 0, conversationGroups: [{ type: 1, conversationGroupId: 'synthetic-group' }], serverTime: 'server-full-nonempty' };
@@ -168,7 +203,7 @@ async function imCases(directory) {
   const deltaSaves = [], memberChanges = [], deltaLog = logger();
   let deltaResponse = { result: 0, changedGroupings: [{ conversationGroupId: 'synthetic-group', addedConversations: ['a'], removedConversations: ['b'] }], syncTime: 'server-delta-cursor' };
   let deltaRequest, deltaError;
-  const delta = run('(' + recent.value('Jt') + ')', {
+  const delta = runBound('groupDelta', '(' + recent.value(ordinary ? 'ln' : 'Jt') + ')', {
     We: { async getConversationGrouping() { return { result: 0, conversationGroups: [] }; }, async getChangedGroupingConversations(cursor) { deltaRequest = cursor; if (deltaError) throw deltaError; return deltaResponse; } },
     V: { $imState: () => ({ sessionGroup: { groupList: [], customGroupMap: {}, currentSessionGroup: 'recent' } }), globalDispatch() {} },
     p: { default: () => Array.prototype.filter }, M: { default: () => Array.prototype.includes }, m: { default: () => Array.prototype.findIndex },
@@ -186,11 +221,12 @@ async function imCases(directory) {
   ok();
 
   const emoji = common(43649);
-  const code = emoji.function('J') + ';' + emoji.function('ae') + ';' + emoji.function('de') + ';de';
+  const code = ordinary ? emoji.function('X') + ';' + emoji.function('te') + ';' + emoji.function('ue') + ';ue' :
+    emoji.function('J') + ';' + emoji.function('ae') + ';' + emoji.function('de') + ';de';
   async function syncCase({ cursor = '10', cached = [], visible = cached, changes = [], full = false, dataMissing = false, relationMissing = false, responseError, transport, database }) {
     const state = { account: { uuid: 'fixture' }, editor: { emoji: { emojiMap: { custom: clone(visible) } } } };
     const db = clone(cached), writes = [], actions = [], log = logger();
-    const sync = run(code, {
+    const sync = runBound('emoji', code, {
       k: { CUSTOM_EMOJI_TYPE: 'custom', EMOJI_RESPONSE_CODE: { SUCCESS: 0 } }, C: { DELETE_TYPE: { DELETE: 1 } },
       O: { $imState: () => state }, y: { CUSTOM_EMOJI_TIMESTAMP: 'emoji-cursor' }, Z: log,
       h: { default: () => Array.prototype.forEach }, _: { default: () => Array.prototype.reduce },
@@ -283,9 +319,9 @@ async function imCases(directory) {
     clearTimeout: id => { pingTimers.delete(id); }
   })({}, netPingExports, id => {
     if (id === 53930) return Object.defineProperty;
-    if (id === 14881) return v => v && v.__esModule ? v : { default: v };
+    if (id === (ordinary ? 114881 : 14881)) return v => v && v.__esModule ? v : { default: v };
     if (id === 56255) return (fn, ms) => { const tid = ++nextPingId; pingTimers.set(tid, { fn, ms }); return tid; };
-    if (id === 83691) return { $imState: () => netPingState };
+    if (id === (ordinary ? 54247 : 83691)) return { $imState: () => netPingState };
     throw new Error('unexpected netPing dep ' + id);
   });
   netPingExports.tcppingImLoginTiming();
@@ -366,7 +402,21 @@ async function imCases(directory) {
       $: { updateLanguagesList() {} }, M: { cancelAllFileSend() {}, stopAllFileReceive() {} },
       ge: { syncAllWindowDraft() {} }, te: { clearQueryTimer() {} }
     };
-    const Ve = run('let Fe=null,_veSeq=0;' + m25007.function('Ve') + ';Ve', ctx);
+    if (ordinary) {
+      ctx.G.IStatus = { None: 0 };
+      ctx.h.delCurrentSession = () => {};
+      ctx.window.Pedestal.callMethod = async method => method === 'method://pedestal/getUserInfo' ? { anyPermission: [] } : [];
+      const initialize = ctx.ae.default;
+      ctx.ae.default = async cfg => initialize(cfg);
+    }
+    const context = bind('login', ctx);
+    if (ordinary) Object.assign(context, {
+      Ye: { default: { pause() {} } }, Ue: { default: { clearDownloadSpaceFlag() {}, showImgDiskLess1gTips() {} } },
+      X: {}, Ge: { cleanBatchSaveConfirmModal() {} }, Ve: { cleanAllLaterModal() {} },
+      He: { cleanShowDialog() {} }, ve: { initProgress: {} }, Be: { default() {} }
+    });
+    const Ve = ordinary ? run('let rt=null,et="",nt=false,nativeLoginSequence=0;' + m25007.function('st') + ';st', context) :
+      run('let Fe=null,_veSeq=0;' + m25007.function('Ve') + ';Ve', context);
     return { Ve, imState, trace, dispatches, dbWaiters, setHoldDb: v => { holdDb = v; } };
   };
   // 1) Normal login -> hourly token refresh -> two-step logout (exact rina sequence)
@@ -431,17 +481,18 @@ async function avatarCases(relative) {
     isNullOrEmpty: value => value == null || value === '' || typeof value === 'object' && Object.keys(value).length === 0,
     handleAccountPrint: value => value, autoGenerateEntry: (name, entry) => name + entry,
     contactLogger: { getLogger: () => () => log },
-    __webpack_require__: id => { if (id === 6113) return crypto; if (id === 57147) return fs; throw new Error('Unexpected checksum dependency ' + id); },
+    __webpack_require__: id => { if (id === (ordinary ? 76982 : 6113)) return crypto; if (id === (ordinary ? 79896 : 57147)) return fs; throw new Error('Unexpected checksum dependency ' + id); },
     _defineProperty: (object, key, value) => { object[key] = value; return object; },
     updateAvatarMap: value => published.push(value), checkSamePersonAvatarExcept: async () => {},
     contactConstant: { AS_AVATAR_RESP_CODE: { SUCCESS: 200, NO_AVATAR: 404, NO_CHANGE: 304, AUTHENTICATION_ERROR: 401, SERVER_ERROR: 500, OTHER_ERROR: -1 } },
     _util__WEBPACK_IMPORTED_MODULE_0__: { yN: () => false }, _publicFunc__WEBPACK_IMPORTED_MODULE_1__: {},
+    _util: { isCrossInstance: () => false }, _publicFunc: {}, exports: {},
     addressServer: { async downloadHeadPortrait(request) { requests.push(request); if (requestError) throw requestError; if (ack === 0) request.resultCallback(response); return { result: ack }; } }
   });
   function evaluate(code) { return vm.runInContext(code, context, { timeout: 10000 }); }
-  for (const name of ['_typeof', '_regeneratorRuntime', 'asyncGeneratorStep', '_asyncToGenerator']) {
-    // Some Babel modules inline _asyncToGenerator at their only use.
-    const module = name === '_asyncToGenerator' ? download : producer;
+  for (const name of ordinary ? ['_typeof', '_regenerator', '_regeneratorDefine2', 'asyncGeneratorStep', '_asyncToGenerator'] :
+    ['_typeof', '_regeneratorRuntime', 'asyncGeneratorStep', '_asyncToGenerator']) {
+    const module = name === '_asyncToGenerator' || ordinary && name === '_typeof' ? download : producer;
     evaluate(module.function(name));
   }
   evaluate('var getImgCheckSum=' + download.value('getImgCheckSum') + ';var getAvatarRealPath=' + download.value('getAvatarRealPath') + ';');
@@ -476,13 +527,21 @@ async function avatarCases(relative) {
   fs.writeFileSync(incoming + name, bytes); await deal(body(200, '"' + digest + '"'));
   assert.deepEqual(fs.readFileSync(main + name), bytes); assert.equal(published.length, 1);
   fs.unlinkSync(main + name); fs.writeFileSync(incoming + name, 'truncated');
-  await deal(body(200, digest)); assert.equal(published.length, 1); assert.equal(fs.existsSync(incoming + name), false); assert.ok(log.errors.length);
-  const count = log.errors.length; await deal(body(200, digest));
-  assert.equal(published.length, 1); assert.equal(log.errors.length, count + 1); assert.equal(log.errors.at(-1)[1].code, 'ENOENT');
-  await deal({}); await deal({ param: { ret: 128 } });
-  assert.equal(log.errors.length, count + 3);
-  await deal({ avatarRequestSkipped: 'cached', param: { ret: 128 } });
-  assert.equal(log.errors.length, count + 4, 'skip metadata must not hide a transport error');
+  if (ordinary) {
+    await assert.rejects(deal(body(200, digest)), /checksum mismatch/);
+    assert.equal(published.length, 1); assert.equal(fs.existsSync(incoming + name), false);
+    await assert.rejects(deal(body(200, digest)), error => error.code === 'ENOENT');
+    for (const invalid of [{}, { param: { ret: 128 } }, { avatarRequestSkipped: 'cached', param: { ret: 128 } }])
+      await assert.rejects(deal(invalid), error => error.nativeResponse === invalid);
+  } else {
+    await deal(body(200, digest)); assert.equal(published.length, 1); assert.equal(fs.existsSync(incoming + name), false); assert.ok(log.errors.length);
+    const count = log.errors.length; await deal(body(200, digest));
+    assert.equal(published.length, 1); assert.equal(log.errors.length, count + 1); assert.equal(log.errors.at(-1)[1].code, 'ENOENT');
+    await deal({}); await deal({ param: { ret: 128 } });
+    assert.equal(log.errors.length, count + 3);
+    await deal({ avatarRequestSkipped: 'cached', param: { ret: 128 } });
+    assert.equal(log.errors.length, count + 4, 'skip metadata must not hide a transport error');
+  }
   requestError = new Error('avatar-transport-failure');
   await assert.rejects(search({ account, avatarUrl: 'https://example.invalid/avatar' }), error => error === requestError);
   requestError = undefined;
@@ -494,7 +553,9 @@ async function avatarCases(relative) {
   context.fs = fs; nodeFs = fs;
   ack = 503;
   result = await search({ account, avatarUrl: 'https://example.invalid/avatar' });
-  assert.equal(result.param.ret, 503); const errors = log.errors.length; await deal(result); assert.equal(log.errors.length, errors + 1);
+  assert.equal(result.param.ret, 503);
+  if (ordinary) await assert.rejects(deal(result), error => error.nativeResponse === result);
+  else { const errors = log.errors.length; await deal(result); assert.equal(log.errors.length, errors + 1); }
   // Successful acknowledgement is not a completed download: retain the result timeout.
   let timeoutCallback;
   context.setTimeout = callback => { timeoutCallback = callback; return 1; };
@@ -507,6 +568,7 @@ async function avatarCases(relative) {
   await assert.rejects(timedOut, error => error.code === 'ETIMEDOUT');
   // Both the IPC wrapper and queued download wrapper must preserve rejections.
   const ipcError = new Error('avatar-ipc-failure');
+  context._plugMethods = { searchAvatar: async () => { throw ipcError; } };
   context._pluginCommunication_plugMethods__WEBPACK_IMPORTED_MODULE_0__ = { u8: async () => { throw ipcError; } };
   evaluate(download.function('contactDownAvatar') + ';' + download.function('_contactDownAvatar') + ';');
   await assert.rejects(context.contactDownAvatar({ account, avatarUrl: 'https://example.invalid/avatar' }), error => error === ipcError);
@@ -517,8 +579,8 @@ async function avatarCases(relative) {
 }
 (async () => {
   try {
-    for (const directory of ['pedestal/im/static/js', 'plugin/im/dist/im/static/js']) await imCases(directory);
-    for (const relative of ['pedestal/contact/js/contact.js', 'plugin/contact/dist/contact/js/contact.js']) await avatarCases(relative);
-    console.log(JSON.stringify({ result: 'passed', groups: cases, scope: 'both IM and contact bundle copies; no network or account access' }));
+    for (const directory of ordinary ? ['plugin/im/dist/static/js'] : ['pedestal/im/static/js', 'plugin/im/dist/im/static/js']) await imCases(directory);
+    for (const relative of ordinary ? ['plugin/contact/dist/js/994.chunk.js'] : ['pedestal/contact/js/contact.js', 'plugin/contact/dist/contact/js/contact.js']) await avatarCases(relative);
+    console.log(JSON.stringify({ result: 'passed', groups: cases, product: ordinary ? 'welink' : 'hit', scope: 'actual matched IM and contact bundles; no network or account access' }));
   } finally { fs.rmSync(temp, { recursive: true, force: true }); }
 })().catch(error => { console.error(error.stack || error); process.exitCode = 1; });
