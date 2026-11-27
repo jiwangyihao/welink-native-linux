@@ -82,6 +82,13 @@ def install(app, require):
          '.then(()=>'+ will_exit + '):' + will_exit + ')'),
         (exit_process, '("linux"===process.platform&&' + ffi + '.stopAll(),'
          + exit_process + ')'),
+        # Module 84230 hands the complete authorization input to debug logging.
+        # Keep the lifecycle message, not passwords/proxy credentials/tokens.
+        # This does not change command 4 or any operational error report.
+        ("_0x294e31[_0x54f9d9(0x137)](_0x54f9d9(0x1f6),_0x129701);",
+         '"linux"===process.platform?'
+         "_0x294e31[_0x54f9d9(0x137)](_0x54f9d9(0x1f6)):"
+         "_0x294e31[_0x54f9d9(0x137)](_0x54f9d9(0x1f6),_0x129701);"),
     ]
     # The upstream constructors log a load error and otherwise publish broken
     # SDK instances. Linux must fail startup rather than look initialized without
