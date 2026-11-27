@@ -118,6 +118,171 @@ function store(initial) {
     }
   };
 }
+async function ordinaryAdmissionCases(common, entry) {
+  // Execute the shipped caller, manager, callbacks, registry, store facade,
+  // PromiseObject and tupConfig. Only the native Startup completion and the
+  // transport boundary are fixtures; this is not native-provider acceptance.
+  const factories = new Map([
+    ...[155059, 609848, 17426, 194062, 719288, 874583].map(id => [id, entry(id)]),
+    ...[307436, 858607, 877297, 940360].map(id => [id, common(id)])
+  ]);
+  function deferred() {
+    let resolve, reject;
+    const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+    return { promise, resolve, reject };
+  }
+  const outcome = promise => promise.then(value => ({ status: 'fulfilled', value }),
+    reason => ({ status: 'rejected', reason }));
+  async function within(promise, phase) {
+    let timer;
+    try {
+      return await Promise.race([promise, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Ordinary admission did not settle: ' + phase)), 2000);
+      })]);
+    } finally { clearTimeout(timer); }
+  }
+  for (const mode of ['success', 'startup-rejected', 'startup-failed', 'account-changed']) {
+    const cache = new Map(), timers = new Set(), events = new Map(), trace = [], sends = [];
+    const startup = deferred(), enteredStartup = deferred(), log = logger();
+    let starts = 0;
+    const schedule = (callback, delay, ...args) => {
+      const timer = setTimeout(() => { timers.delete(timer); callback(...args); }, delay);
+      timers.add(timer);
+      return timer;
+    };
+    const cancelTimer = timer => { timers.delete(timer); clearTimeout(timer); };
+    const readinessPath = path.join(path.dirname(app), 'app/native/im_readiness');
+    const window = {
+      store: store({ im: { account: { uuid: 'admission-owner' } } }),
+      getLogger: () => () => log,
+      addEventListener(name, callback) {
+        if (!events.has(name)) events.set(name, new Set());
+        events.get(name).add(callback);
+      },
+      require(name) {
+        if (name === 'path') return path;
+        assert.equal(name, readinessPath, 'The manager must load the deployed readiness gate');
+        return require(path.join(app, 'native/im_readiness.js'));
+      },
+      Pedestal: { logRootPath: '/fixture/logs', getAddonPath: () => '/fixture/addons' },
+      coreOsApi: { setOsEnvPath(value) { trace.push(['environment', value]); } }
+    };
+    const unused = () => { throw new Error('Unexpected unrelated admission collaborator'); };
+    const primitives = new Map([
+      [53930, Object.defineProperty], [378928, Object.getOwnPropertyDescriptor], [887842, WeakMap],
+      [114881, value => value && value.__esModule ? value : { default: value }],
+      [200271, (object, key, value) => Object.defineProperty(object, key,
+        { value, configurable: true, enumerable: true, writable: true })],
+      [474707, Map], [685569, JSON.stringify], [61240, Promise], [56255, schedule],
+      [286226, value => value.forEach], [711051, unused], [619580, unused],
+      [818809, { imgExtractTextUt: unused }],
+      [712305, { isWin32: () => false, isMac: () => false }],
+      [54247, { $imState: () => window.store.getState().im }],
+      [322927, { getAppDataPath: () => '/fixture/appdata' }],
+      [786499, { async getEnvInfo() { trace.push(['environment-ready']); return { ffiPath: 'fixture-ffi' }; } }]
+    ]);
+    function load(id) {
+      if (primitives.has(id)) return primitives.get(id);
+      if (cache.has(id)) return cache.get(id).exports;
+      assert.ok(factories.has(id), 'Unexpected ordinary admission dependency ' + id);
+      const module = { exports: {} };
+      cache.set(id, module);
+      run(factories.get(id).text, { window, clearTimeout: cancelTimer,
+        process: { platform: 'linux', resourcesPath: path.dirname(app) } })(module, module.exports, load);
+      return module.exports;
+    }
+    const registry = load(858607).default;
+    load(874583); // The actual facade reads window.store.getState().im.
+    const Manager = load(609848).default, constants = load(877297);
+    load(155059); // Registers the actual ordinary tupAdapter caller.
+    const caller = registry.getInstance('tupAdapter');
+    const imManager = new Manager(constants.ModuleTypeEnum.MODULE_TYPE_IM);
+    registry.setInstance('tupIm', {
+      imManager,
+      LoadLibrary(...args) {
+        ++starts;
+        trace.push(['startup', ...args]);
+        enteredStartup.resolve();
+        return startup.promise;
+      }
+    });
+    for (const [name, method] of [
+      ['tupOfflineFile', 'LoadLibrary'], ['tupSqlite', 'LoadLibrary'],
+      ['tupNativetools', 'LoadLibrary'], ['tupMigration', 'setPath'],
+      ['tupImAndexport', 'LoadLibrary'], ['tupImNotify', 'register'], ['tupAdapterNotify', 'register']
+    ]) registry.setInstance(name, { [method](...args) { trace.push([name, method, ...args]); } });
+    load(719288); // The real initializer awaits and validates Startup's receipt.
+    const config = registry.getInstance('tupConfig');
+    Manager.imLib = {
+      SendMsg(text, moduleType) {
+        const message = JSON.parse(text);
+        sends.push({ message, moduleType });
+        // A synchronous transport callback must still settle via the shipped
+        // deferred LibCallback -> JSCallback map, after Request registers it.
+        Manager.LibCallback(JSON.stringify({ rsp: message.cmd, sno: message.sno,
+          result: 0, param: { receipt: 'admission-fixture' } }), moduleType);
+        return 0;
+      },
+      Shutdown() { trace.push(['shutdown']); return 0; }
+    };
+    const payload = { userAccount: 'admission-owner', receiverAccount: 'recipient', msgIdList: ['message'] };
+    try {
+      let settled = false;
+      const pending = outcome(caller.MessageForward(payload)).then(result => { settled = true; return result; });
+      await within(Promise.race([enteredStartup.promise, pending.then(() => {
+        throw new Error('The real caller settled before reaching Startup');
+      })]), mode + ': entering Startup');
+      const ready = config.init(), initialization = outcome(ready);
+      assert.equal(config.init(), ready, 'Repeated init must share the real readiness promise');
+      assert.equal(starts, 1);
+      assert.equal(settled, false, 'The caller must remain queued while Startup is pending');
+      assert.equal(sends.length, 0, 'BuildAndSend must not run before Startup succeeds');
+      assert.equal(window.store.subscribers.size, 1, 'Queued work must retain its account-change subscription');
+      const failure = mode === 'startup-rejected' ? new Error('startup fixture rejected') :
+        { result: 19, resultDes: 'startup fixture failed' };
+      if (mode === 'account-changed') {
+        window.store.dispatch({ im: { account: { uuid: 'different-owner' } } });
+        assert.equal(window.store.subscribers.size, 0, 'Account cancellation must detach queued work');
+      }
+      if (mode === 'startup-rejected') startup.reject(failure);
+      else startup.resolve(mode === 'startup-failed' ? failure : { result: 0 });
+      const [result, initialized] = await within(Promise.all([pending, initialization]), mode + ': completion');
+      if (mode === 'success') {
+        assert.equal(initialized.status, 'fulfilled');
+        assert.equal(result.status, 'fulfilled');
+        assert.equal(sends.length, 1, 'The real deferred caller must send exactly once');
+        assert.equal(sends[0].moduleType, constants.ModuleTypeEnum.MODULE_TYPE_ADAPTER);
+        assert.equal(sends[0].message.cmd, constants.CMD.MESSAGE_FORWARD);
+        assert.deepEqual(sends[0].message.param, payload);
+        assert.equal(result.value.sno, sends[0].message.sno);
+        assert.equal(result.value.rsp, sends[0].message.cmd);
+        assert.equal(result.value.param.receipt, 'admission-fixture');
+      } else {
+        assert.equal(result.status, 'rejected');
+        assert.equal(sends.length, 0, 'Failed or stale admission must never send or replay');
+        if (mode === 'account-changed') {
+          assert.equal(initialized.status, 'fulfilled');
+          assert.equal(result.reason.code, 'ECANCELED');
+        } else {
+          assert.equal(initialized.status, 'rejected');
+          assert.equal(initialized.reason, failure);
+          assert.equal(result.reason, failure);
+          assert.equal(trace.some(item => item[0] === 'tupOfflineFile'), false,
+            'Rejected Startup must prevent later native initialization');
+        }
+      }
+      assert.equal(starts, 1);
+      assert.equal(window.store.subscribers.size, 0);
+      assert.equal(caller.tupAdapter.jsCallback.instance.size, 0, 'No callback request may remain unowned');
+      assert.equal(timers.size, 0, 'Callback completion must retire its timeout');
+      ok();
+    } finally {
+      imManager.Shutdown();
+      for (const timer of timers) clearTimeout(timer);
+    }
+  }
+}
+
 async function imCases(directory) {
   const common = bundle(directory + '/common.js'), init = ordinary ? common : bundle(directory + '/7326.js'), entry = bundle(directory + '/im.js');
   const log = logger();
@@ -168,6 +333,7 @@ async function imCases(directory) {
   assert.equal(api.imStore.state, next);
   registryStore = { getState() { throw new Error('real-store-failure'); } };
   assert.throws(initialize, /real-store-failure/); ok();
+  if (ordinary) await ordinaryAdmissionCases(common, entry);
 
   // Execute the actual grouping decision and full-sync implementation, not a rewritten predicate.
   const recent = common(87951);
