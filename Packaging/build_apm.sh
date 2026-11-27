@@ -4,18 +4,18 @@
 # and network access to that base's Debian/Spark dependency repositories.
 set -euo pipefail
 usage() {
-    printf '%s\n' 'Usage: build_apm.sh --deb PATH --output DIRECTORY [--base NAME]' \
+    printf '%s\n' 'Usage: build_apm.sh --deb PATH --output DIRECTORY [--base NAME] [--product hit|welink]' \
         'Default base: amber-pm-trixie (installed Debian 13 base, glibc 2.41).' \
         'The converter installs libc6-i386 from the DEB dependencies into the app layer.' \
         'No application or user profile is launched/modified by this build.'
 }
 fail() { printf 'build_apm: %s\n' "$*" >&2; exit 1; }
-deb= output= base=amber-pm-trixie
+deb= output= base=amber-pm-trixie product=
 while (($#)); do
     case "$1" in
-        --deb|--output|--base)
+        --deb|--output|--base|--product)
             (($# >= 2)) || fail "Missing value for $1"
-            case "$1" in --deb) deb=$2 ;; --output) output=$2 ;; --base) base=$2 ;; esac
+            case "$1" in --deb) deb=$2 ;; --output) output=$2 ;; --base) base=$2 ;; --product) product=$2 ;; esac
             shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) fail "Unknown argument: $1" ;;
@@ -30,9 +30,20 @@ done
 deb=$(realpath -e -- "$deb")
 [[ -f $deb ]] || fail 'The native DEB must be a regular file'
 native_version=$(dpkg-deb -f "$deb" Version)
-[[ $(dpkg-deb -f "$deb" Package) == cn.edu.hit.welink.native &&
-   $native_version =~ ^45\.(0|[1-9][0-9]*)-1$ &&
-   $(dpkg-deb -f "$deb" Architecture) == amd64 ]] || fail 'Expected a versioned cn.edu.hit.welink.native amd64 package'
+native_package=$(dpkg-deb -f "$deb" Package)
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+product=$(/usr/bin/python3 -I - "$here/../NativeIntegration" "$native_package" "$native_version" "$product" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from native_product import parse_version
+name, version, selected = sys.argv[2:]
+parsed = parse_version('r' + version.removesuffix('-1')) if version.endswith('-1') else None
+if not parsed or parsed['product']['packageName'] != name or (selected and selected != parsed['product']['id']):
+    raise SystemExit('Native DEB metadata does not match the selected product/version')
+print(parsed['product']['id'])
+PY
+)
+[[ $(dpkg-deb -f "$deb" Architecture) == amd64 ]] || fail 'Expected a native amd64 package'
 minimum_glibc=$(dpkg-deb -f "$deb" Depends | python3 -c 'import re,sys; m=re.search(r"\blibc6-i386\s*\(\s*>=\s*([0-9]+(?:\.[0-9]+)+)\s*\)",sys.stdin.read()); m or sys.exit("Missing declared ia32 glibc minimum"); print(m.group(1))')
 base_root=/var/lib/apm/apm/files/ace-env/var/lib/apm/$base/files/ace-env
 [[ -d $base_root && -f $base_root/var/lib/dpkg/status ]] || fail "Install the complete APM base with: apm install $base"
@@ -40,11 +51,10 @@ glibc=$(dpkg-query --admindir="$base_root/var/lib/dpkg" -W -f='${Version}' libc6
 dpkg --compare-versions "$glibc" ge "$minimum_glibc" || fail "The selected base glibc $glibc is older than required $minimum_glibc"
 mkdir -p -- "$output"
 output=$(realpath -e -- "$output")
-package=cn.edu.hit.welink.native.apm
+package=$native_package.apm
 version=${native_version}-apm
 basename=${package}_${version}_amd64.deb
 [[ ! -e $output/$basename && ! -L $output/$basename ]] || fail 'Refusing to overwrite an existing APM release'
-here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 # ace-run-pkg exposes /home, not an arbitrary caller-selected output directory.
 # Keep converter inputs in its mounted home; only the final artifact uses output.
 work=$(mktemp -d "${HOME:?HOME is required by the APM converter}/.welink-apm.XXXXXXXX")
@@ -54,17 +64,28 @@ umask 022
 trap 'rm -rf -- "$work"' EXIT
 mkdir "$work/input" "$work/converted" "$work/final"
 dpkg-deb --raw-extract "$deb" "$work/input"
-/usr/bin/python3 -I - "$work/input" "$here/apm_launch.sh" <<'PY'
+/usr/bin/python3 -I - "$work/input" "$here/apm_launch.sh" "$native_package" "$product" "$native_version" <<'PY'
 from pathlib import Path
 import re
 import shutil
 import sys
 
-root, launcher = map(Path, sys.argv[1:])
-package = 'cn.edu.hit.welink.native.apm'
-app = root / 'opt/apps/cn.edu.hit.welink.native'
+root, launcher = map(Path, sys.argv[1:3])
+native_package, product, version = sys.argv[3:]
+package = native_package + '.apm'
+app = root / 'opt/apps' / native_package
 files = app / 'files'
-for name in ('package_install.py', 'seed.py', 'chrome-sandbox', 'tools/install_desktop.py'):
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(launcher.parent))
+import seed
+manifest = seed.load(files)
+prefix = 'hit-native-linux-ia32-' if product == 'hit' else 'welink-native-linux-ia32-'
+if (manifest.get('version') != 'r' + version.removesuffix('-1') or
+        manifest.get('build') != prefix + manifest['version'] or manifest.get('product', product) != product):
+    raise SystemExit('The native DEB seed does not match its product/version metadata')
+for name in ('package_install.py', 'seed.py', 'chrome-sandbox', 'tools/install_desktop.py',
+             'tools/native_product.py', 'tools/native_products.json', 'tools/extract_asar.py',
+             'tools/image-inputs.lock.json' if product == 'hit' else 'tools/image-inputs.welink.lock.json'):
     if not (files / name).is_file() or (files / name).is_symlink():
         raise SystemExit('Missing regular bootstrap component: ' + name)
 control = (root / 'DEBIAN/control').read_text()
@@ -72,20 +93,20 @@ if not re.search(r'\blibc6-i386\s*\(\s*>=\s*[0-9]+(?:\.[0-9]+)+\s*\)', control):
     raise SystemExit('The DEB must declare its libc6-i386 minimum so the converter installs the ia32 loader')
 shutil.copyfile(launcher, files / 'bin/launch')
 (files / 'bin/launch').chmod(0o755)
-(files / 'bin/setup').write_text('#!/bin/bash\nset -euo pipefail\nexec /opt/apps/cn.edu.hit.welink.native/files/bin/launch --no-launch "$@"\n')
+(files / 'bin/setup').write_text('#!/bin/bash\nset -euo pipefail\nexec /opt/apps/' + native_package + '/files/bin/launch --no-launch "$@"\n')
 (files / 'bin/setup').chmod(0o755)
 # The converter reads extracted desktop files with ordinary host tools. Resolve
 # the DEB's absolute entry/icon symlinks into staged regular files first: never
 # let its sed/grep follow a path into a different installed host package.
-old_desktop = app / 'entries/applications/cn.edu.hit.welink.native.desktop'
+old_desktop = app / 'entries/applications' / (native_package + '.desktop')
 if old_desktop.is_symlink() or not old_desktop.is_file():
     raise SystemExit('Missing canonical Spark desktop entry')
 text = old_desktop.read_text()
 replacements = {
-    'Name': 'WeLink (HIT Native / APM)',
-    'Name[zh_CN]': '哈工大 WeLink（原生 APM 版）',
-    'Exec': '/opt/apps/cn.edu.hit.welink.native/files/bin/launch %u',
-    'TryExec': '/opt/apps/cn.edu.hit.welink.native/files/bin/launch',
+    'Name': 'WeLink (HIT Native / APM)' if product == 'hit' else 'WeLink (Native / APM)',
+    'Name[zh_CN]': '哈工大 WeLink（原生 APM 版）' if product == 'hit' else 'WeLink（原生 APM 版）',
+    'Exec': '/opt/apps/' + native_package + '/files/bin/launch %u',
+    'TryExec': '/opt/apps/' + native_package + '/files/bin/launch',
     'Icon': package,
 }
 for key in replacements:
@@ -95,17 +116,18 @@ text = '\n'.join(key + '=' + replacements[key] if (key := line.partition('=')[0]
                  for line in text.splitlines()) + '\n'
 old_desktop.unlink()
 (app / 'entries/applications' / (package + '.desktop')).write_text(text)
-public_entry = root / 'usr/share/applications/cn.edu.hit.welink.native.desktop'
+public_entry = root / 'usr/share/applications' / (native_package + '.desktop')
 public_entry.unlink()
 (public_entry.parent / (package + '.desktop')).write_text(text)
-old_icon = app / 'entries/icons/hicolor/scalable/apps/cn.edu.hit.welink.native.svg'
+old_icon = app / 'entries/icons/hicolor/scalable/apps' / (native_package + '.svg')
 icon = old_icon.read_bytes()
 old_icon.unlink()
 (old_icon.parent / (package + '.svg')).write_bytes(icon)
-public_icon = root / 'usr/share/icons/hicolor/scalable/apps/cn.edu.hit.welink.native.svg'
+public_icon = root / 'usr/share/icons/hicolor/scalable/apps' / (native_package + '.svg')
 public_icon.unlink()
 (public_icon.parent / (package + '.svg')).write_bytes(icon)
-for old, new in (('welink-native', 'welink-native-apm'), ('welink-native-setup', 'welink-native-apm-setup')):
+command = 'welink-native' if product == 'hit' else 'welink-native-standard'
+for old, new in ((command, command + '-apm'), (command + '-setup', command + '-apm-setup')):
     link = root / 'usr/bin' / old
     target = link.readlink()
     link.unlink()
@@ -123,7 +145,7 @@ converted=$work/converted/$basename
    $(dpkg-deb -f "$converted" Version) == "$version" &&
    $(dpkg-deb -f "$converted" Architecture) == amd64 ]] || fail 'Converter output metadata differs from the APM contract'
 dpkg-deb --raw-extract "$converted" "$work/final"
-/usr/bin/python3 -I - "$work/final" "$work/input" "$base_root" "$base" <<'PY'
+/usr/bin/python3 -I - "$work/final" "$work/input" "$base_root" "$base" "$native_package" <<'PY'
 import hashlib
 from pathlib import Path, PurePosixPath
 import shutil
@@ -131,10 +153,11 @@ import sys
 
 root, original, base_root = map(Path, sys.argv[1:4])
 base = sys.argv[4]
-package = 'cn.edu.hit.welink.native.apm'
+native_package = sys.argv[5]
+package = native_package + '.apm'
 layer = root / 'var/lib/apm' / package
 core = layer / 'files/core'
-app_path = Path('opt/apps/cn.edu.hit.welink.native/files')
+app_path = Path('opt/apps') / native_package / 'files'
 if not core.is_dir() or (layer / 'info').read_text().splitlines() != [base]:
     raise SystemExit('Converter output lacks the actual selected APM layer/dependency metadata')
 if base not in (layer / 'info_debug').read_text().splitlines():
@@ -146,10 +169,10 @@ if base not in [dependency.strip().split()[0] for dependency in depends.split(',
     raise SystemExit('The converted package does not depend on its installed base')
 entry = layer / 'entries/applications' / (package + '.desktop')
 lines = entry.read_text().splitlines()
-if ('Exec=apm run ' + package + ' /opt/apps/cn.edu.hit.welink.native/files/bin/launch %u' not in lines or
+if ('Exec=apm run ' + package + ' /' + str(app_path / 'bin/launch') + ' %u' not in lines or
         'X-APM-APPID=' + package not in lines or 'Icon=' + package not in lines):
     raise SystemExit('The real converter did not create the expected APM desktop dispatch')
-if list((layer / 'entries/applications').glob('cn.edu.hit.welink.native.desktop')):
+if list((layer / 'entries/applications').glob(native_package + '.desktop')):
     raise SystemExit('The APM package must not export the host native desktop identity')
 # Export a host entry point which mounts only private writable layers and uses
 # APM's installed ace-run. The converter's package/base layers stay root-owned.
@@ -159,11 +182,11 @@ shutil.copyfile(original / app_path / 'bin/launch', layer / 'files/launch')
 entry.write_text('\n'.join('Exec=/bin/bash -- ' + host_launcher + ' %u' if line.startswith('Exec=') else line
                           for line in lines) + '\nTryExec=' + host_launcher + '\n')
 for relative in (Path('usr/share/applications') / (package + '.desktop'),
-                 Path('opt/apps/cn.edu.hit.welink.native/entries/applications') / (package + '.desktop')):
+                 Path('opt/apps') / native_package / 'entries/applications' / (package + '.desktop')):
     internal = core / relative
     if internal.is_symlink() or not internal.is_file():
         raise SystemExit('Missing converted internal APM desktop entry')
-    internal.write_text('\n'.join('Exec=/opt/apps/cn.edu.hit.welink.native/files/bin/launch %u' if line.startswith('Exec=') else line
+    internal.write_text('\n'.join('Exec=/' + str(app_path / 'bin/launch') + ' %u' if line.startswith('Exec=') else line
                                  for line in internal.read_text().splitlines()) + '\n')
 # Check payload bytes against the prepared source, and restore its file modes:
 # upstream converter blanket-chmods everything to 0755. APM chrome-sandbox is

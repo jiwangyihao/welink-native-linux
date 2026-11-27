@@ -166,6 +166,99 @@ static int application_root(char root[PATH_MAX])
     return 0;
 }
 
+#ifdef PEDESTAL_NATIVE_INTEGRITY
+static int open_asset_nofollow(const char *relative)
+{
+    char path[PATH_MAX];
+    if(application_root(path) || path[0]!='/') return -1;
+    size_t root_length=strlen(path),relative_length=strlen(relative);
+    if(root_length+relative_length+2>sizeof(path)) return -1;
+    if(path[root_length-1]!='/') path[root_length++]='/';
+    memcpy(path+root_length,relative,relative_length+1);
+
+    /* Walk the root too: open(root) would follow symlinked parent directories.
+     * Each descriptor pins the directory used for the next component. */
+    int directory=open("/",O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+    if(directory<0) return -1;
+    char *component=path+1;
+    for(;;) {
+        char *slash=strchr(component,'/');
+        if(slash) *slash=0;
+        int flags=O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK;
+        if(slash) flags|=O_DIRECTORY;
+        int next=openat(directory,component,flags);
+        close(directory);
+        if(next<0 || !slash) return next;
+        directory=next;
+        component=slash+1;
+    }
+}
+#endif
+
+int pedestal_integrity_read_asset(const char *relative,size_t max_bytes,void **data,size_t *length)
+{
+    if(data) *data=NULL;
+    if(length) *length=0;
+#ifndef PEDESTAL_NATIVE_INTEGRITY
+    /* The vendor baseline cannot authorize bytes in a native application image. */
+    (void)relative; (void)max_bytes;
+    return 102;
+#else
+    if(!data || !length || !max_bytes || max_bytes>(size_t)PTRDIFF_MAX ||
+       !relative || strnlen(relative,PATH_MAX)==PATH_MAX || !safe_relative_path(relative)) return 102;
+    const char *trusted=NULL;
+    for(size_t i=0;i<INTEGRITY_COUNT;i++) {
+        if(!strcmp(relative,INTEGRITY_ASSETS[i].relative_path)) {
+            trusted=INTEGRITY_ASSETS[i].sha256_hex;
+            break;
+        }
+    }
+    unsigned char expected[32];
+    if(hex_decode_sha256(trusted,expected)) return 102;
+    int fd=open_asset_nofollow(relative);
+    if(fd<0) return 102;
+
+    int result=102;
+    struct stat attributes;
+    unsigned char *buffer=NULL;
+    EVP_MD_CTX *context=NULL;
+    if(fstat(fd,&attributes) || !S_ISREG(attributes.st_mode) || attributes.st_size<0 ||
+       (uintmax_t)attributes.st_size>(uintmax_t)max_bytes) goto done;
+    size_t size=(size_t)attributes.st_size,offset=0;
+    buffer=malloc(size?size:1);
+    if(!buffer) goto done;
+    context=EVP_MD_CTX_new();
+    if(!context || EVP_DigestInit_ex(context,EVP_sha256(),NULL)!=1) goto done;
+    while(offset<size) {
+        ssize_t count=read(fd,buffer+offset,size-offset);
+        if(count<0 && errno==EINTR) continue;
+        if(count<=0 || EVP_DigestUpdate(context,buffer+offset,(size_t)count)!=1) goto done;
+        offset+=(size_t)count;
+    }
+    /* Do not accept a bounded prefix if the file grows during the read. */
+    unsigned char extra;
+    ssize_t count;
+    do { count=read(fd,&extra,1); } while(count<0 && errno==EINTR);
+    if(count!=0) goto done;
+    unsigned char actual[32]; unsigned digest_length=0;
+    if(EVP_DigestFinal_ex(context,actual,&digest_length)!=1 || digest_length!=sizeof(actual)) goto done;
+    if(memcmp(actual,expected,sizeof(actual))) { result=101; goto done; }
+
+    /* These are the bytes just hashed, not a reopened file or a live mapping. */
+    *data=buffer; *length=size;
+    buffer=NULL;
+    result=0;
+done:
+    EVP_MD_CTX_free(context);
+    free(buffer);
+    close(fd);
+    return result;
+#endif
+}
+
+void pedestal_integrity_release_asset(void *data)
+{ free(data); }
+
 static int digest_file(EVP_MD_CTX *context,int fd,unsigned epoch,unsigned char digest[32])
 {
     unsigned char buffer[65536]; unsigned length=0;

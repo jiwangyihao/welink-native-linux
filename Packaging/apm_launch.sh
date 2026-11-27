@@ -22,17 +22,29 @@ import sys
 import tempfile
 import time
 
-package = 'cn.edu.hit.welink.native.apm'
 if os.getuid() == 0:
     raise SystemExit('Launch WeLink APM as the desktop user, not root')
 script = Path(sys.argv[1]).resolve(strict=True)
 package_root = script.parent.parent
-if script.name != 'launch' or script.parent.name != 'files' or package_root.name != package:
+package = package_root.name
+if script.name != 'launch' or script.parent.name != 'files' or not package.endswith('.apm'):
     raise SystemExit('The APM host launcher must come from the installed package')
-for item in (script, package_root, package_root / 'files/core'):
-    info = item.stat()
-    if info.st_uid != 0 or info.st_mode & 0o022:
+bootstrap = package_root / 'files/core/opt/apps' / package.removesuffix('.apm') / 'files'
+for item in (script, package_root, package_root / 'files/core', bootstrap / 'seed.json', bootstrap / 'seed.py',
+             bootstrap / 'tools/delta.py', bootstrap / 'tools/native_product.py', bootstrap / 'tools/native_products.json'):
+    info = item.lstat()
+    if item.is_symlink() or info.st_uid != 0 or info.st_mode & 0o022:
         raise SystemExit('Installed APM executable layers must remain root-owned and non-writable')
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(bootstrap))
+import seed
+recipe = seed.load(bootstrap)
+identity = seed.parse_build(recipe.get('build'))
+if (not identity or recipe.get('version') != identity['version'] or
+        recipe.get('product', identity['product']['id']) != identity['product']['id'] or
+        package != identity['product']['packageName'] + '.apm'):
+    raise SystemExit('Installed APM package does not match its native seed identity')
+product = identity['product']
 home = Path.home().absolute()
 if home.resolve() != home or home.stat().st_uid != os.getuid():
     raise SystemExit('HOME must be canonical and owned by the desktop user')
@@ -64,7 +76,7 @@ finally:
 # instead of allowing it to split or reinterpret the mount paths.
 if not re.fullmatch(r'[A-Za-z0-9_./@%+=-]+', str(home)):
     raise SystemExit('The installed APM runtime does not safely support this HOME pathname')
-state = home / '.local/state/welink-native-apm'
+state = home / '.local/state' / ('welink-native-apm' if product['id'] == 'hit' else package)
 state.mkdir(parents=True, mode=0o700, exist_ok=True)
 info = state.stat()
 if state.resolve() != state or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
@@ -175,7 +187,7 @@ try:
     # Keep its loader inside explicit user/PID namespaces with a matching procfs.
     result = subprocess.run(['/usr/bin/bwrap', '--unshare-user', '--unshare-pid',
                              '--dev-bind', '/', '/', '--proc', '/proc', '--',
-                             str(runtime), '/opt/apps/cn.edu.hit.welink.native/files/bin/launch'], env=environment)
+                             str(runtime), '/opt/apps/' + product['packageName'] + '/files/bin/launch'], env=environment)
 finally:
     if os.path.ismount(merged):
         subprocess.run(['/usr/bin/fusermount3', '-u', str(merged)], check=True)
@@ -184,13 +196,8 @@ finally:
 raise SystemExit(result.returncode)
 APM_HOST
 fi
-if [[ ${APM_PKG_NAME:-} != cn.edu.hit.welink.native.apm ]]; then
-    printf '%s\n' 'The WeLink APM launcher cannot run inside a different APM package.' >&2
-    exit 1
-fi
-export WELINK_NATIVE_APM_PACKAGE=cn.edu.hit.welink.native.apm
 unset INVOCATION_ID SYSTEMD_EXEC_PID
-exec /usr/bin/python3 -I - "$@" <<'PY'
+exec /usr/bin/python3 -I - "${BASH_SOURCE[0]}" "$@" <<'PY'
 import ctypes
 import errno
 import fcntl
@@ -204,7 +211,22 @@ import stat
 import struct
 import sys
 import time
-arguments = sys.argv[1:]
+script = Path(sys.argv[1]).resolve(strict=True)
+bootstrap = script.parent.parent
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(bootstrap))
+import seed
+recipe = seed.load(bootstrap)
+identity = seed.parse_build(recipe.get('build'))
+if not identity or recipe.get('version') != identity['version']:
+    raise SystemExit('Invalid APM recipe identity')
+product = identity['product']
+package = product['packageName'] + '.apm'
+if (bootstrap != Path('/opt/apps') / product['packageName'] / 'files' or
+        os.environ.get('APM_PKG_NAME') != package or recipe.get('product', product['id']) != product['id']):
+    raise SystemExit('The WeLink APM launcher cannot activate another product or package')
+os.environ['WELINK_NATIVE_APM_PACKAGE'] = package
+arguments = sys.argv[2:]
 arguments_file = os.environ.pop('WELINK_NATIVE_APM_ARGUMENTS_FILE', None)
 if arguments_file:
     fd = os.open(arguments_file, os.O_RDONLY | os.O_NOFOLLOW)
@@ -218,7 +240,7 @@ if arguments_file:
 
 if os.getuid() == 0:
     raise SystemExit('Launch WeLink APM as the desktop user, not root')
-state = Path.home().resolve() / '.local/state/welink-native-apm'
+state = Path.home().resolve() / '.local/state' / ('welink-native-apm' if product['id'] == 'hit' else package)
 state.mkdir(parents=True, mode=0o700, exist_ok=True)
 info = state.stat()
 if state.resolve() != state or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
@@ -305,7 +327,7 @@ socket_inode = filename.stat().st_ino
 server.listen(8)
 selector = selectors.DefaultSelector()
 selector.register(server, selectors.EVENT_READ)
-launcher = Path.home().resolve() / '.local/bin/hit-welink-native-apm'
+launcher = Path.home().resolve() / '.local/bin' / (product['stateName'] + '-apm')
 
 def forward_signal(number, _frame):
     children = Path('/proc/self/task') / str(os.getpid()) / 'children'
@@ -318,7 +340,7 @@ def forward_signal(number, _frame):
 for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     signal.signal(number, forward_signal)
 
-command = ['/usr/bin/python3', '-I', '/opt/apps/cn.edu.hit.welink.native/files/package_install.py', *arguments]
+command = ['/usr/bin/python3', '-I', str(bootstrap / 'package_install.py'), *arguments]
 initial = os.posix_spawn(command[0], command, os.environ)
 exit_code = 0
 try:

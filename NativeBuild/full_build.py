@@ -11,9 +11,9 @@ import subprocess
 import sys
 
 from acquire import digest
-from acquire_image_inputs import (INPUT_LOCK, RUNTIME_LOCK, add_input_arguments,
+from acquire_image_inputs import (RUNTIME_LOCK, add_input_arguments,
                                   prepare_binary_runtime, prepare_image_inputs,
-                                  stage_runtime_archive)
+                                  stage_runtime_archive, vendor_extractor)
 
 
 ROOT = Path(__file__).resolve().parent
@@ -84,16 +84,21 @@ def build(args):
         raise RuntimeError("The archive cache and build workspace must not contain one another")
     if any(character.isspace() for character in str(work) + str(REPO) + str(cache)):
         raise RuntimeError("The existing GNU make/FFI recipes require checkout, work and cache paths without whitespace")
-    required = ["innoextract", "npm", "node", "make", "cmake", "pkg-config", "readelf", "dpkg-deb", "tar", "xz", "bash"]
+    required = ["npm", "node", "make", "cmake", "pkg-config", "readelf", "dpkg-deb", "tar", "xz", "bash"]
     if args.runtime_mode == "source":
         required.append("git")
     missing = [name for name in required if shutil.which(name) is None]
     if missing:
         raise RuntimeError("Missing host tools: " + ", ".join(missing) + "; see docs/BUILD.md")
+    vendor_extractor(json.loads(args.input_lock.read_bytes())["vendor"])
     if not args.accept_vendor_terms:
         raise RuntimeError("Read docs/BUILD.md and publisher terms; use --accept-vendor-terms only with authorization")
     work.mkdir(parents=True, mode=0o700)
     cache.mkdir(parents=True, exist_ok=True)
+    # Freeze the selected recipe before a long build so provenance describes
+    # the exact manifest consumed, even if its source is subsequently edited.
+    overrides_manifest = work / "overrides-manifest.json"
+    shutil.copyfile(args.overrides_manifest, overrides_manifest)
     environment = build_environment(cache, args.jobs)
     input_args = argparse.Namespace(**vars(args))
     input_args.output = work / "image-inputs"
@@ -130,7 +135,7 @@ def build(args):
          "--electron-source", toolchain, "--archives", ffi_archives], environment)
     overrides = work / "vendor-overrides"
     run([sys.executable, ROOT / "prepare_overrides.py", "--vendor-app", inputs / "vendor-app",
-         "--output", overrides], environment)
+         "--manifest", overrides_manifest, "--output", overrides], environment)
     image = work / "image"
     manifest = work / "integrity"
     run([sys.executable, ROOT / "assemble_app.py", "prepare", "--vendor-app", inputs / "vendor-app",
@@ -147,15 +152,20 @@ def build(args):
     run(["bash", REPO / "build.sh", native, "sqlite_plugin.dll.so"], environment)
     run([sys.executable, ROOT / "assemble_app.py", "finalize", "--output", image,
          "--manifest-dir", manifest, "--checker", native / "sqlite_plugin.dll.so"], environment)
-    locks = [INPUT_LOCK, ROOT / "sources.lock.json", ROOT / "dependencies.lock.json",
-             ROOT / "vendor-overrides.json", ROOT / "ffi/source-lock.json", ROOT / "ffi/package-lock.json",
-             ROOT / "electron-runtime/packages.lock.json", ROOT / "electron-runtime/source-lock.json",
-             ROOT / "electron-runtime/args.gn", REPO / "Conference/vendor/management/package-lock.json"]
+    locks = [(args.input_lock, inputs / "image-inputs.lock.json"),
+             (args.overrides_manifest, overrides_manifest)]
+    locks.extend((path, path) for path in (
+        ROOT / "sources.lock.json", ROOT / "dependencies.lock.json",
+        ROOT / "ffi/source-lock.json", ROOT / "ffi/package-lock.json",
+        ROOT / "electron-runtime/packages.lock.json", ROOT / "electron-runtime/source-lock.json",
+        ROOT / "electron-runtime/args.gn", REPO / "Conference/vendor/management/package-lock.json"))
     if args.runtime_mode == "binary":
-        locks.append(RUNTIME_LOCK)
+        locks.append((RUNTIME_LOCK, RUNTIME_LOCK))
     provenance = {"formatVersion": 1, "build": args.build_id, "image": str(image),
-                  "runtime": runtime_provenance,
-                  "locks": {path.relative_to(REPO).as_posix(): digest(path).hexdigest() for path in locks},
+                  "runtime": runtime_provenance, "inputLock": str(args.input_lock),
+                  "overridesManifest": str(args.overrides_manifest),
+                  "locks": {(path.relative_to(REPO).as_posix() if path.is_relative_to(REPO) else str(path)):
+                            digest(snapshot).hexdigest() for path, snapshot in locks},
                   "checkerSha256": digest(native / "sqlite_plugin.dll.so").hexdigest(),
                   "acceptance": "Finalized image only; desktop/account/meeting/update acceptance is separate."}
     (work / "build-inputs.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
@@ -174,6 +184,8 @@ def main():
     parser.add_argument("--runtime-mode", choices=("binary", "source"), default="binary",
                         help="verified custom-runtime dependency (default) or fresh Electron/Chromium source build")
     parser.add_argument("--runtime-archive", type=Path, help="exact custom-runtime archive from the binary lock")
+    parser.add_argument("--overrides-manifest", type=Path, default=ROOT / "vendor-overrides.json",
+                        help="explicit vendor override recipe (default: the existing HIT manifest)")
     add_input_arguments(parser)
     args = parser.parse_args()
     if sys.version_info < (3, 12):
@@ -188,6 +200,8 @@ def main():
         parser.error("--work cannot be a symlink")
     args.work = args.work.resolve()
     args.cache = args.cache.resolve()
+    args.input_lock = args.input_lock.resolve()
+    args.overrides_manifest = args.overrides_manifest.resolve()
     os.umask(0o077)
     try:
         build(args)

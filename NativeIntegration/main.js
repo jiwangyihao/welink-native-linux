@@ -8,6 +8,7 @@ const { installImAdapterMain } = require('./im_adapter_main');
 const { installPlatformMain } = require('./platform_main');
 const { installWindowOpacity, createMainIpc } = require('./desktop_main');
 const { acquireProfileGate } = require('./update_profile_gate');
+const { forVendor } = require('./native_product');
 
 let installation;
 
@@ -20,14 +21,15 @@ function privateDirectory(directory) {
 function install() {
   if (installation) return installation;
   if (process.platform !== 'linux' || process.arch !== 'ia32' || process.type !== 'browser')
-    throw new Error('This native HIT APP entry requires the Linux ia32 Electron main process');
+    throw new Error('This native WeLink entry requires the Linux ia32 Electron main process');
   const { app } = electron;
   const appRoot = fs.realpathSync(app.getAppPath());
+  const product = forVendor(JSON.parse(fs.readFileSync(path.join(appRoot, 'package.json'), 'utf8')));
   const override = process.env.WELINK_NATIVE_PROFILE_DIR;
   if (override && !path.isAbsolute(override)) throw new Error('WELINK_NATIVE_PROFILE_DIR must be absolute');
   // This is a new native profile. No Wine registry, account directory or key
   // store is imported, rewritten, or used as an authentication fallback.
-  const profileGate = acquireProfileGate({ profile: override || path.join(app.getPath('appData'), 'cn.edu.hit.welink.native') });
+  const profileGate = acquireProfileGate({ profile: override || path.join(app.getPath('appData'), product.packageName), product });
   // Keep this SH descriptor open through native cleanup and actual process
   // exit. Both direct Electron startup and launch-welink obey the same gate.
   process.env.WELINK_NATIVE_PROFILE_DIR = profileGate.profileRoot;
@@ -224,9 +226,14 @@ function start() {
     vendorMain = new Module(mainFile, module);
     vendorMain.filename = mainFile;
     vendorMain.paths = Module._nodeModulePaths(appRoot);
+    let moduleConfigReader;
     vendorMain.require = function(request) {
       if (request === 'path') return mainPaths;
       if (request === 'electron') return mainElectron;
+      if (request === path.join(path.dirname(process.execPath), 'wk_security.node')) {
+        moduleConfigReader ||= require('./module_config').createModuleConfigReader({ appRoot, executable: process.execPath });
+        return moduleConfigReader;
+      }
       return Module.prototype.require.call(this, request);
     };
     Module._cache[mainFile] = vendorMain;

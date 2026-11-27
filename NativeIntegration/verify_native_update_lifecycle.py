@@ -31,6 +31,7 @@ class Lifecycle(unittest.TestCase):
         self.profile = self.root / 'profile'
         self.profile.mkdir(mode=0o700)
         (self.profile / 'database').write_text('old-schema-and-user-data')
+        (self.profile / '.welink-native-profile').write_text('welink-native-profile-v1\n')
         backup_root = self.root / '.profile-backup'
         backup_root.mkdir(mode=0o700)
         self.backup = backup_root / 'profile'
@@ -42,9 +43,16 @@ class Lifecycle(unittest.TestCase):
         launch.chmod(0o755)
         build = self.base / 'resources/app/native'
         build.mkdir(parents=True)
-        (build / 'build.json').write_text(json.dumps({'build': 'hit-native-linux-ia32-r45.11'}))
+        (build / 'build.json').write_text(json.dumps({'build': 'hit-native-linux-ia32-r45.11', 'platform': 'linux', 'arch': 'ia32'}))
+        (build.parent / 'package.json').write_text(json.dumps({'productName': 'HIT APP', 'version': '7.47.6'}))
+        for name in ('native_product.py', 'native_products.json'):
+            shutil.copyfile(Path(__file__).with_name(name), build / name)
         self.target = self.root / 'new/image'
         self.target.mkdir(parents=True)
+        target_native = self.target / 'resources/app/native'
+        target_native.mkdir(parents=True)
+        (target_native / 'build.json').write_text(json.dumps({'build': 'hit-native-linux-ia32-r45.12', 'platform': 'linux', 'arch': 'ia32'}))
+        shutil.copyfile(build.parent / 'package.json', target_native.parent / 'package.json')
         self.integration = self.root / 'launcher'
         self.integration.write_text('old-launcher')
         before = supervisor.snapshot(self.integration)
@@ -58,6 +66,7 @@ class Lifecycle(unittest.TestCase):
         self.tx.base, self.tx.target, self.tx.home = self.base, self.target, self.root
         self.tx.systemd, self.tx.child, self.tx.unit = False, None, 'isolated-regression.service'
         self.tx.apm_package = None
+        self.tx.product = supervisor.PRODUCTS['hit']
         self.tx.request = {'token': 'a' * 64, 'oldPid': 99999999, 'oldStartTime': '0'}
         self.tx.manifest = {'build': 'hit-native-linux-ia32-r45.12'}
         self.tx.journal = {'phase': 'starting', 'profile': str(self.profile), 'base': str(self.base), 'target': str(self.target),
@@ -130,7 +139,8 @@ class Lifecycle(unittest.TestCase):
         script = (
             "const fs=require('fs');\n"
             "fs.writeFileSync(" + json.dumps(str(attempted)) + ",'attempting');\n"
-            "const gate=require(" + json.dumps(str(helper)) + ").acquireProfileGate({profile:" + json.dumps(str(self.profile)) + "});\n"
+            "const gate=require(" + json.dumps(str(helper)) + ").acquireProfileGate({profile:" + json.dumps(str(self.profile)) +
+            ",product:require(" + json.dumps(str(helper.with_name('native_product.js'))) + ").products.hit});\n"
             "fs.writeFileSync(" + json.dumps(str(entered)) + ",JSON.stringify({inode:fs.statSync(gate.profileRoot,{bigint:true}).ino.toString(),"
             "data:fs.readFileSync(gate.profileRoot+'/database','utf8'),fdOpen:fs.fstatSync(gate.fd).isFile()}));\n"
             "process.stdin.resume();\n"
@@ -245,7 +255,7 @@ class Lifecycle(unittest.TestCase):
         finally:
             os.close(exclusive)
         self.wait_file(entered, child)
-        self.assertEqual((profile / '.welink-native-profile').read_text(), 'welink-native-profile-v1\n')
+        self.assertEqual(json.loads((profile / '.native-product.json').read_bytes()), {'format': 1, 'product': 'hit', 'apmPackage': None})
         self.assertEqual((profile / 'gdk-pixbuf-loaders.cache').read_text(), 'fixture registry\n')
         probe = supervisor.open_profile_gate(profile)
         try:
@@ -427,6 +437,8 @@ for name in ('work','profile','backup','base','target','home'):
     setattr(transaction,name,Path(state[name]))
 transaction.request=state['request']
 transaction.manifest=state['manifest']
+transaction.product=module.PRODUCTS['hit']
+transaction.apm_package=None
 transaction.systemd=False
 transaction.child=None
 transaction.unit='isolated-rollback-crash.service'
@@ -574,6 +586,204 @@ raise RuntimeError('The requested rollback interruption was not reached')
         finally:
             if child.poll() is None:
                 child.terminate(); child.wait()
+
+    def start_first_profile_claim(self, profile, implementation, product='welink', pause_at='link'):
+        if implementation == 'python':
+            script = r"""
+import errno,importlib.util,json,os,sys
+from pathlib import Path
+sys.dont_write_bytecode=True
+spec=importlib.util.spec_from_file_location('claim_product',sys.argv[1])
+module=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+profile=Path(sys.argv[2])
+def pause(filename):
+    print(json.dumps({'paused':str(filename)}),flush=True)
+    if sys.stdin.read(1)!='\n': raise RuntimeError('Claim interleaving was not released')
+if sys.argv[4] in ('link','exdev'):
+    link=os.link
+    def held_link(source,destination,*args,**kwargs):
+        if Path(destination)==profile/'.native-product.json': pause(source)
+        if sys.argv[4]=='exdev': raise OSError(errno.EXDEV,'cross-device link fixture')
+        return link(source,destination,*args,**kwargs)
+    os.link=held_link
+else:
+    scan=Path.iterdir
+    held=False
+    def held_scan(directory):
+        global held
+        if directory==profile and not held:
+            held=True
+            pause(directory)
+        return scan(directory)
+    Path.iterdir=held_scan
+module.assert_profile_product(profile,module.PRODUCTS[sys.argv[3]],claim=True)
+print('claimed',flush=True)
+"""
+            command = [sys.executable, '-I', '-c', script, str(Path(__file__).with_name('native_product.py')), str(profile), product, pause_at]
+        else:
+            node = shutil.which('node')
+            self.assertIsNotNone(node, 'Node is required for the real JavaScript profile-claim regression')
+            script = r"""
+const fs=require('fs'),path=require('path');
+const helper=process.argv[1],profile=process.argv[2],product=process.argv[3];
+function pause(filename){
+  process.stdout.write(JSON.stringify({paused:filename})+'\n');
+  const input=Buffer.alloc(1);
+  if(fs.readSync(0,input,0,1,null)!==1||input[0]!==10)throw new Error('Claim interleaving was not released');
+}
+if(['link','exdev'].includes(process.argv[4])){
+  const link=fs.linkSync;
+  fs.linkSync=(source,destination)=>{
+    if(destination===path.join(profile,'.native-product.json'))pause(source);
+    if(process.argv[4]==='exdev')throw Object.assign(new Error('cross-device link fixture'),{code:'EXDEV'});
+    return link(source,destination);
+  };
+}else{
+  const scan=fs.readdirSync;let held=false;
+  fs.readdirSync=(directory,...args)=>{
+    if(directory===profile&&!held){held=true;pause(directory);}
+    return scan(directory,...args);
+  };
+}
+require(helper).assertProfileProduct({profile,product:require(path.join(path.dirname(helper),'native_product.js')).products[product],claim:true});
+process.stdout.write('claimed\n');
+"""
+            command = [node, '-e', script, str(Path(__file__).with_name('update_profile_gate.js')), str(profile), product, pause_at]
+        environment = dict(os.environ, HOME=str(self.root), XDG_CONFIG_HOME=str(self.root / '.config'))
+        for name in ('WELINK_NATIVE_APM_PACKAGE', 'APM_PKG_NAME', 'IS_ACE_ENV'):
+            environment.pop(name, None)
+        child = subprocess.Popen(command, env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, start_new_session=True)
+        announcement = child.stdout.readline()
+        self.assertTrue(announcement, child.stderr.read().decode(errors='replace') if child.poll() is not None else 'Missing claim interleaving receipt')
+        return child, Path(json.loads(announcement)['paused'])
+
+    def finish_first_profile_claim(self, child, error=None):
+        output, errors = child.communicate(input=b'\n', timeout=5)
+        if error is None:
+            self.assertEqual(child.returncode, 0, errors.decode(errors='replace'))
+            self.assertEqual(output, b'claimed\n')
+        else:
+            self.assertNotEqual(child.returncode, 0)
+            self.assertIn(error, errors.decode(errors='replace'))
+
+    def test_cross_filesystem_claim_error_preserves_profile_and_explains_subdirectory(self):
+        for implementation in ('python', 'javascript'):
+            for product in ('hit', 'welink'):
+                with self.subTest(implementation=implementation, product=product):
+                    profile = self.root / ('mount-root-' + implementation + '-' + product)
+                    profile.mkdir(mode=0o700)
+                    if product == 'hit':
+                        (profile / '.welink-native-profile').write_text('welink-native-profile-v1\n')
+                        (profile / 'database').write_bytes(b'existing HIT data')
+                    before = {path.name: path.read_bytes() for path in profile.iterdir()}
+                    child, staged = self.start_first_profile_claim(profile, implementation, product=product, pause_at='exdev')
+                    self.finish_first_profile_claim(child, error='use a private subdirectory of the mount')
+                    self.assertEqual({path.name: path.read_bytes() for path in profile.iterdir()}, before)
+                    self.assertFalse(staged.exists(), 'Cross-filesystem publication failure must clean its staging file')
+
+    def test_interrupted_first_profile_claim_is_recoverable(self):
+        for implementation in ('python', 'javascript'):
+            with self.subTest(implementation=implementation):
+                profile = self.root / ('crashed-first-' + implementation)
+                child, staged = self.start_first_profile_claim(profile, implementation)
+                self.assertEqual(staged.parent, profile.parent)
+                self.assertEqual(staged.stat().st_dev, profile.stat().st_dev)
+                os.killpg(child.pid, 9)
+                child.communicate(timeout=5)
+                self.assertTrue(staged.exists(), 'The abrupt crash must leave its real incomplete claim behind')
+                self.assertEqual(list(profile.iterdir()), [], 'Incomplete claim bytes must not poison profile ownership')
+                retry, _ = self.start_first_profile_claim(profile, implementation)
+                self.finish_first_profile_claim(retry)
+                supervisor.assert_profile_product(profile, supervisor.PRODUCTS['welink'], home=self.root)
+
+    def test_concurrent_first_profile_claims_keep_one_complete_identity(self):
+        for first, second in (('python', 'javascript'), ('javascript', 'python')):
+            with self.subTest(first=first):
+                profile = self.root / ('concurrent-first-' + first)
+                winner, first_stage = self.start_first_profile_claim(profile, first)
+                contender, second_stage = self.start_first_profile_claim(profile, second)
+                self.assertNotEqual(first_stage, second_stage)
+                self.assertEqual(list(profile.iterdir()), [])
+                self.finish_first_profile_claim(winner)
+                (profile / 'database').write_text('winner-started-after-claim')
+                self.finish_first_profile_claim(contender)
+                self.assertEqual((profile / 'database').read_text(), 'winner-started-after-claim')
+                supervisor.assert_profile_product(profile, supervisor.PRODUCTS['welink'], home=self.root)
+        profile = self.root / 'competing-product-claims'
+        winner, _ = self.start_first_profile_claim(profile, 'python', product='hit')
+        contender, _ = self.start_first_profile_claim(profile, 'javascript')
+        self.finish_first_profile_claim(winner)
+        self.finish_first_profile_claim(contender, error='another product or package')
+        supervisor.assert_profile_product(profile, supervisor.PRODUCTS['hit'], home=self.root)
+
+    def test_claim_rechecks_marker_published_after_missing_file_read(self):
+        for implementation in ('python', 'javascript'):
+            for foreign in (False, True):
+                with self.subTest(implementation=implementation, foreign=foreign):
+                    profile = self.root / ('late-marker-' + implementation + '-' + str(foreign))
+                    profile.mkdir(mode=0o700)
+                    contender, _ = self.start_first_profile_claim(profile, implementation, pause_at='scan')
+                    if not foreign:
+                        supervisor.assert_profile_product(profile, supervisor.PRODUCTS['welink'], home=self.root, claim=True)
+                    (profile / 'database').write_text('existing-profile-data')
+                    self.finish_first_profile_claim(contender, error='unmarked existing profile' if foreign else None)
+                    self.assertEqual((profile / 'database').read_text(), 'existing-profile-data')
+                    self.assertEqual((profile / '.native-product.json').exists(), not foreign)
+
+    def test_metadata_requires_matching_ordinary_product_and_upstream(self):
+        vendor = {'productName': 'WeLink', 'version': '7.59.1'}
+        metadata = {'build': 'welink-native-linux-ia32-r46.2', 'platform': 'linux', 'arch': 'ia32',
+                    'product': 'welink', 'upstream': {'product': 'WeLink', 'version': '7.59.1'}}
+        self.assertEqual(supervisor.parse_metadata(metadata, vendor)['product'], supervisor.PRODUCTS['welink'])
+        for change in ({'product': 'hit'}, {'upstream': {'product': 'HIT APP', 'version': '7.47.6'}},
+                       {'upstream': None}, {'platform': 'win32'}, {'arch': 'x64'}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                supervisor.parse_metadata(dict(metadata, **change), vendor)
+        for missing in ('product', 'upstream'):
+            value = dict(metadata)
+            value.pop(missing)
+            with self.subTest(missing=missing), self.assertRaises(ValueError):
+                supervisor.parse_metadata(value, vendor)
+        with self.assertRaises(ValueError):
+            supervisor.parse_metadata(metadata, {'productName': 'HIT APP', 'version': '7.47.6'})
+
+    def test_ordinary_profile_identity_and_rollback(self):
+        product = supervisor.PRODUCTS['welink']
+        self.tx.product = product
+        for image, version in ((self.base, 'r46.1'), (self.target, 'r46.2')):
+            native = image / 'resources/app/native'
+            (native / 'build.json').write_text(json.dumps({'build': product['buildPrefix'] + '-' + version, 'platform': 'linux', 'arch': 'ia32',
+                                                         'product': product['id'], 'upstream': {'product': product['vendorProduct'], 'version': product['vendorVersion']}}))
+            (native.parent / 'package.json').write_text(json.dumps({'productName': product['vendorProduct'], 'version': product['vendorVersion']}))
+        marker = {'format': 1, 'product': 'welink', 'apmPackage': None}
+        for directory in (self.profile, self.backup):
+            supervisor.atomic(directory / '.native-product.json', marker)
+        self.tx.manifest['build'] = 'welink-native-linux-ia32-r46.2'
+        self.tx.journal['product'] = 'welink'
+        self.tx.save('starting')
+        self.tx.rollback()
+        self.assert_restored()
+        self.assertEqual(json.loads((self.profile / '.native-product.json').read_bytes()), marker)
+
+    def test_profile_marker_rejects_cross_product_and_apm(self):
+        profile = self.root / 'new-ordinary-profile'
+        product = supervisor.PRODUCTS['welink']
+        supervisor.assert_profile_product(profile, product, home=self.root, claim=True)
+        supervisor.assert_profile_product(profile, product, home=self.root)
+        for other, package in ((supervisor.PRODUCTS['hit'], None), (product, product['packageName'] + '.apm')):
+            with self.assertRaisesRegex(ValueError, 'another product or package'):
+                supervisor.assert_profile_product(profile, other, package, home=self.root, claim=True)
+        with self.assertRaisesRegex(ValueError, 'unmarked existing profile'):
+            supervisor.assert_profile_product(self.profile, product, home=self.root, claim=True)
+        for path in (self.root / '.local/share/hit-welink-native/profile', self.root / '.config/cn.edu.hit.welink.native'):
+            with self.assertRaisesRegex(ValueError, 'another native product'):
+                supervisor.assert_profile_product(path, product, home=self.root, claim=True)
+        with patch.dict(os.environ, {'WELINK_NATIVE_APM_PACKAGE': 'cn.edu.hit.welink.native.apm',
+                                    'APM_PKG_NAME': 'cn.edu.hit.welink.native.apm', 'IS_ACE_ENV': '1'}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, 'package environment'):
+                supervisor.package_context(product)
 
     def test_native_worker_remains_visible_outside_literal_image_directory(self):
         executable = self.root / 'custom-container/resources/app/native/libexec/worker'

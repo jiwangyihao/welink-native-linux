@@ -15,12 +15,18 @@ wmctrl through a read-only private bind, without installing them on the host.
 """
 
 import argparse
+import json
 import os
 from pathlib import Path
 import pwd
 import shutil
 import subprocess
+import sys
 import tempfile
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "NativeIntegration"))
+from native_product import parse_metadata
 
 
 NAMESPACE = r'''#!/bin/bash
@@ -29,26 +35,21 @@ work=$1
 image=$2
 output=$3
 tools=$4
+release=$5
 mount --make-rprivate /
 ip link set lo up
 [[ -z $(ip -4 route show default) && -z $(ip -6 route show default) ]]
-primary="$work/releases/hit-welink-native-r45.8/image"
-alternate="$work/releases/hit-welink-native-r45.8-routing-fixture/image"
+primary="$work/releases/$release/image"
+alternate="$work/releases/$release-routing-fixture/image"
 for destination in "$primary" "$alternate"; do
   mount -t tmpfs -o mode=0755,nodev tmpfs "$destination"
-  for src in "$image"/*; do
-    dst="$destination/${src##*/}"
-    if [[ ${src##*/} == chrome-sandbox ]]; then
-      # Same pinned image bytes, with the SUID mode required by genuine Electron.
-      install -m4755 -- "$src" "$dst"
-    elif [[ -L $src ]]; then
-      ln -s -- "$(readlink -- "$src")" "$dst"
-    else
-      if [[ -d $src ]]; then mkdir "$dst"; else touch "$dst"; fi
-      mount --bind "$src" "$dst"
-      mount -o remount,bind,ro "$dst"
-    fi
-  done
+  # full_build keeps source directories private; make only this namespace copy readable.
+  cp -a --reflink=auto -- "$image/." "$destination/"
+  find "$destination" -type d -exec chmod a+rx -- {} +
+  find "$destination" -type f -exec chmod a+r -- {} +
+  [[ -f $destination/chrome-sandbox && ! -L $destination/chrome-sandbox ]]
+  chown root:root "$destination/chrome-sandbox"
+  chmod 4755 "$destination/chrome-sandbox"
   mount -o remount,ro,nodev "$destination"
 done
 mount --bind "$output" "$work/evidence"
@@ -113,6 +114,9 @@ def main():
     for name in ("electron", "chrome-sandbox", "launch-welink", "resources/app/main.jsc", "resources/app/native/desktop_main.js"):
         if not (image / name).is_file():
             parser.error("Missing integrated image input: " + str(image / name))
+    identity = json.loads((image / "resources/app/native/build.json").read_bytes())
+    parsed = parse_metadata(identity, json.loads((image / "resources/app/package.json").read_bytes()))
+    release = parsed["product"]["stateName"] + "-" + parsed["version"]
     output = args.output.absolute()
     output.mkdir(parents=True, exist_ok=True)
     if any(output.iterdir()):
@@ -125,18 +129,26 @@ def main():
     work.chmod(0o755)
     succeeded = False
     try:
-        for name in ("releases/hit-welink-native-r45.8/image", "releases/hit-welink-native-r45.8-routing-fixture/image", "evidence", "homes/bootstrap", "user-runtime", "tools"):
+        for name in (f"releases/{release}/image", f"releases/{release}-routing-fixture/image", "evidence", "homes/bootstrap", "user-runtime", "tools"):
             (work / name).mkdir(parents=True, exist_ok=True)
+        for name in ("releases", f"releases/{release}", f"releases/{release}-routing-fixture"):
+            (work / name).chmod(0o755)
         for name in ("homes", "homes/bootstrap", "user-runtime"):
             os.chown(work / name, nobody.pw_uid, nobody.pw_gid)
             (work / name).chmod(0o700)
         shutil.copyfile(source / "install_desktop.py", work / "install_desktop.py")
         shutil.copyfile(source.parent / "NativeIntegration/verify_desktop_integration.js", work / "verify_desktop_integration.js")
+        for name in ("native_product.js", "native_product.py", "native_products.json"):
+            shutil.copyfile(source.parent / "NativeIntegration" / name, work / name)
+        (work / "image-identity.json").write_text(json.dumps({"build": identity["build"]}) + "\n")
         (work / "namespace.sh").write_text(NAMESPACE)
         (work / "display.sh").write_text(DISPLAY)
         (work / "selection").write_text(args.slice)
+        for path in work.iterdir():
+            if path.is_file():
+                path.chmod(0o644)
         command = ["unshare", "--mount", "--net", "--pid", "--fork", "--mount-proc", "--propagation", "private",
-                   "/bin/bash", str(work / "namespace.sh"), str(work), str(image), str(output), str(tools) if tools else ""]
+                   "/bin/bash", str(work / "namespace.sh"), str(work), str(image), str(output), str(tools) if tools else "", release]
         with (output / "runner.log").open("w") as log:
             result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=255)
         succeeded = result.returncode == 0

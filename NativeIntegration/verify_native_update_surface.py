@@ -16,6 +16,7 @@ import urllib.request
 
 import websockets
 from websockets.exceptions import ConnectionClosed
+from native_product import PRODUCTS, parse_version
 
 IDENTITY = r'''(async () => {
   const deadline = Date.now() + 20000;
@@ -29,7 +30,7 @@ IDENTITY = r'''(async () => {
   return {platform:process.platform,electron:process.versions.electron,consumer:typeof window.coreUpgrade.checkUpgrade,httpDownload,route:location.hash};
 })()'''
 CHECK = 'window.coreUpgrade.checkUpgrade({entry:"native-signed-update-gui-acceptance",isUserClick:true})'
-ROUTES = ('/main/im', '/login/Auth2Login/Webview', '/login/LoginPage', '/login/WPFirstTimeAuthentication/empty')
+ROUTES = ('/login', '/main/im', '/login/Auth2Login/Webview', '/login/LoginPage', '/login/WPFirstTimeAuthentication/empty')
 
 
 def json_file(path):
@@ -37,9 +38,11 @@ def json_file(path):
 
 
 def integration_hashes(home):
-    names = ('.local/bin/hit-welink-native', '.local/share/applications/cn.edu.hit.welink.native.desktop',
-             '.local/share/applications/hit-welink-native.desktop', '.config/mimeapps.list',
-             '.local/share/applications/mimeapps.list')
+    names = ['.config/mimeapps.list', '.local/share/applications/mimeapps.list']
+    for product in PRODUCTS.values():
+        names.extend('.local/share/applications/' + name for name in product['desktopIds'])
+        names.extend(('.local/bin/' + product['stateName'], '.local/bin/' + product['stateName'] + '-apm',
+                      '.local/share/applications/' + product['packageName'] + '.apm.desktop'))
     result = []
     for name in names:
         try:
@@ -168,10 +171,11 @@ async def observe(args, before, baseline, old_pid, invoked):
                     receipt = json_file(directory / 'readiness.json')
                     assert receipt['token'] == request['token'] and receipt['status'] == 'ready'
                     assert receipt['profile'] == str(args.profile)
-                    assert receipt['build'] == 'hit-native-linux-ia32-' + args.target
+                    assert receipt['build'] == args.product['buildPrefix'] + '-' + args.target
+                    assert receipt.get('apmPackage') == (args.product['packageName'] + '.apm' if args.apm else None)
                     assert receipt['route'] in ROUTES and receipt['mounted'] is True
                     executable = Path('/proc', str(receipt['pid']), 'exe').readlink()
-                    expected = Path(request['baseImage']).parent.parent / ('hit-welink-native-' + args.target) / 'image/electron'
+                    expected = Path(request['baseImage']).parent.parent / (args.product['stateName'] + '-' + args.target) / 'image/electron'
                     assert executable == expected
                     assert json_file(executable.parent / 'resources/app/native/build.json')['build'] == receipt['build']
                     assert not Path('/proc', str(request['oldPid'])).exists()
@@ -201,7 +205,7 @@ async def main(args):
                 print('Inspect the real native dialog, then choose Close.', flush=True)
                 result = await cdp.evaluate(CHECK, 180)
                 assert result['status'] == args.expect, result
-                assert result['current'] == {'build': 'hit-native-linux-ia32-' + args.version, 'version': args.version}
+                assert result['current'] == {'build': args.product['buildPrefix'] + '-' + args.version, 'version': args.version}
                 if args.expect == 'error':
                     assert result.get('error', {}).get('code')
                 else:
@@ -251,12 +255,19 @@ if __name__ == '__main__':
     parser.add_argument('--profile', type=Path)
     parser.add_argument('--home', type=Path, default=Path.home())
     parser.add_argument('--updates-dir', type=Path)
+    parser.add_argument('--apm', action='store_true', help='Observe the matching isolated APM update context')
     arguments = parser.parse_args()
     arguments.home = arguments.home.resolve()
-    arguments.updates_dir = arguments.updates_dir or arguments.home/'.local/state/welink-native-updates'
-    if not 0 < arguments.port < 65536 or not re.fullmatch(r'r45\.[0-9]+', arguments.version):
+    installed = parse_version(arguments.version)
+    if not 0 < arguments.port < 65536 or not installed:
         parser.error('Supply a loopback port and expected native version')
-    if arguments.action != 'check' and (arguments.expect != 'available' or not re.fullmatch(r'r45\.[0-9]+', arguments.target or '') or
-            arguments.profile is None or not arguments.profile.is_absolute() or arguments.profile.resolve() != arguments.profile):
-        parser.error('Install/cancel/rollback requires available target and exact canonical profile')
+    arguments.product = installed['product']
+    state = ('welink-native' + ('-apm' if arguments.apm else '') + '-updates' if arguments.product['id'] == 'hit' else
+             arguments.product['stateName'] + ('-apm' if arguments.apm else '') + '/updates')
+    arguments.updates_dir = arguments.updates_dir or arguments.home / '.local/state' / state
+    target = parse_version(arguments.target)
+    if arguments.action != 'check' and (arguments.expect != 'available' or not target or target['product'] != arguments.product or
+            target['revision'] <= installed['revision'] or arguments.profile is None or
+            not arguments.profile.is_absolute() or arguments.profile.resolve() != arguments.profile):
+        parser.error('Install/cancel/rollback requires a newer same-product target and exact canonical profile')
     asyncio.run(main(arguments))

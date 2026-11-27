@@ -50,6 +50,22 @@ const actions = {
   }
 };
 Object.defineProperty(actions, '__esModule', { value: true });
+const welinkActions = {
+  ...actions,
+  AUTO_UPGRADE_IDLE_SECONDS: 1800,
+  async checkIsIDLE({ thresholdSeconds } = {}) {
+    if (!Number.isFinite(thresholdSeconds) || thresholdSeconds < 0)
+      throw failure('EINVAL', 'The idle threshold must be a nonnegative number of seconds.');
+    const reply = await window.coreTup.utilSDK.getSysIdleSeconds();
+    if (!reply || reply.result !== 0)
+      throw failure('EIO', 'The native system idle query failed.');
+    const seconds = reply.param && reply.param.idleSeconds;
+    if (!Number.isFinite(seconds) || seconds < 0)
+      throw failure('EPROTO', 'The native system idle query returned an invalid duration.');
+    return seconds > thresholdSeconds;
+  }
+};
+Object.defineProperty(welinkActions, '__esModule', { value: true });
 const transport = {
   upgradeByHttp: backgroundCheck,
   downloadFromHttp: unsupportedAsync,
@@ -57,5 +73,5 @@ const transport = {
 };
 Object.defineProperty(transport, '__esModule', { value: true });
 
-module.exports = Object.freeze({ actions: Object.freeze(actions), transport: Object.freeze(transport),
-  backgroundCheck, manualCheck, unsupported, unsupportedAsync });
+module.exports = Object.freeze({ actions: Object.freeze(actions), welinkActions: Object.freeze(welinkActions),
+  transport: Object.freeze(transport), backgroundCheck, manualCheck, unsupported, unsupportedAsync });

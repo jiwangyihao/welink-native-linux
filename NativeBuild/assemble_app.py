@@ -19,6 +19,9 @@ import stat
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "NativeIntegration"))
+from native_product import for_vendor, parse_build
+
 FORMAT = 1
 CHECKER = "native/lib/sqlite_plugin.dll.so"
 NATIVE_LIBRARIES = {
@@ -43,6 +46,8 @@ NATIVE_LIBRARIES = {
 NATIVE_EXECUTABLES = ("welink-import-export-worker", "welink-voice-worker", "welink-render-surface-worker")
 NATIVE_HELPERS = (
     "main.js", "desktop_main.js", "ffi.js", "platform.js", "platform_main.js", "platform_settings.js",
+    "native_product.js", "native_product.py", "native_products.json",
+    "module_config.js",
     "update_config.js", "update_main.js", "update_renderer.js",
     "update_manifest.js", "update_download.js", "update_install.js", "update_supervisor.py",
     "update_readiness.js", "update_progress.html", "update_progress.js", "update_progress_preload.js",
@@ -120,7 +125,7 @@ if [[ -n ${WELINK_NATIVE_PROFILE_DIR:-} ]]; then
 else
   CONFIG=${XDG_CONFIG_HOME:-${HOME:?HOME is required}/.config}
   [[ $CONFIG = /* ]] || fail 'XDG_CONFIG_HOME must be absolute.'
-  PROFILE=$CONFIG/cn.edu.hit.welink.native
+  PROFILE=$CONFIG/@NATIVE_PACKAGE@
 fi
 [[ $PROFILE = /* ]] || fail 'WELINK_NATIVE_PROFILE_DIR must be absolute.'
 [[ ! -L $PROFILE ]] || fail 'The native profile directory must not be a symlink.'
@@ -133,23 +138,18 @@ case "$PROFILE/" in */.wine/*|*/drive_c/*|*/dosdevices/*) fail 'Wine state is no
 # The descriptor remains open across exec, until Electron actually exits.
 unset LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH NODE_PATH NODE_OPTIONS ELECTRON_RUN_AS_NODE PYTHONPATH PYTHONHOME OPENSSL_CONF OPENSSL_MODULES
 if [[ -n ${WELINK_NATIVE_PROFILE_GATE_FD:-} ]]; then
-  /usr/bin/python3 -I "$NATIVE/update_supervisor.py" --check-profile-gate "$PROFILE" "$WELINK_NATIVE_PROFILE_GATE_FD" ||
+  /usr/bin/python3 -I -B "$NATIVE/update_supervisor.py" --check-profile-gate "$PROFILE" "$WELINK_NATIVE_PROFILE_GATE_FD" ||
     fail 'Invalid or unavailable inherited native profile gate.'
 else
-  exec /usr/bin/python3 -I "$NATIVE/update_supervisor.py" --launch-profile-gate "$PROFILE" "$SELF" "$@"
+  exec /usr/bin/python3 -I -B "$NATIVE/update_supervisor.py" --launch-profile-gate "$PROFILE" "$SELF" "$@"
 fi
 if [[ -e $PROFILE ]]; then
   [[ -d $PROFILE && -O $PROFILE ]] || fail 'The native profile must be a directory owned by this user.'
 else
   mkdir -p -m 700 -- "$PROFILE"
 fi
-MARKER=$PROFILE/.welink-native-profile
-if [[ ! -e $MARKER && ! -L $MARKER ]]; then
-  [[ -z $(find "$PROFILE" -mindepth 1 -maxdepth 1 -print -quit) ]] || fail 'Refusing to import an existing non-native profile.'
-  (set -o noclobber; printf 'welink-native-profile-v1\n' > "$MARKER")
-fi
-[[ -f $MARKER && ! -L $MARKER && -O $MARKER ]] || fail 'Invalid native profile ownership marker.'
-[[ $(cat -- "$MARKER") = welink-native-profile-v1 ]] || fail 'Unrecognized native profile.'
+MARKER=$PROFILE/.native-product.json
+[[ -f $MARKER && ! -L $MARKER && -O $MARKER ]] || fail 'Invalid native product profile marker.'
 MODE=$(stat -c '%a' -- "$PROFILE")
 (( (8#$MODE & 077) == 0 )) || fail 'The native profile must have private permissions (0700).'
 # A separate native profile is the only writable application state. No registry,
@@ -160,7 +160,7 @@ unset PREBUILDS_ONLY FFI_NAPI_PREBUILD REF_NAPI_PREBUILD
 export LD_LIBRARY_PATH="$RUNTIME:$NATIVE/lib/runtime"
 SANDBOX_ARGS=()
 if [[ -n ${WELINK_NATIVE_APM_PACKAGE:-} ]]; then
-  [[ $WELINK_NATIVE_APM_PACKAGE = cn.edu.hit.welink.native.apm &&
+  [[ $WELINK_NATIVE_APM_PACKAGE = @NATIVE_PACKAGE@.apm &&
      ${IS_ACE_ENV:-} = 1 && ${APM_PKG_NAME:-} = "$WELINK_NATIVE_APM_PACKAGE" ]] ||
     fail 'The APM sandbox backend requires the matching Amber PM application.'
   for argument in "$@"; do
@@ -1369,6 +1369,13 @@ def install_native_updates(app):
         filename.write_text(source, encoding="utf-8")
 
 
+def verify_ffi_hook(app):
+    hook = app / HOOK
+    matches = re.findall(r"require\(['\"]([^'\"]*native/ffi)['\"]\)", hook.read_text(encoding="utf-8"))
+    require(len(matches) == 1 and (hook.parent / matches[0]).resolve() == (app / "native/ffi").resolve(),
+            f"library.js does not resolve app/native/ffi from its actual installed layout: {hook}")
+
+
 def install_overrides(args, app):
     source = args.vendor_overrides
     for path in tree_files(source):
@@ -1378,6 +1385,15 @@ def install_overrides(args, app):
         require(target.is_file() and not target.is_symlink(), f"Override has no actual installed target: {relative}")
         target.unlink()  # Only the copy made by this invocation, never an input.
         copy_file(path, target, source)
+    if for_vendor(load_json(app / "package.json"))["id"] == "welink":
+        from general_core import install as install_core
+        from general_conference import install as install_conference
+        from general_data import install as install_data
+        install_core(app, require)
+        install_conference(app, require)
+        install_data(app, require)
+        verify_ffi_hook(app)
+        return
     # The Linux facade used to initialize auth before the native service could decline the link.
     # Initialization for supported online links is owned by RendererMeetingBridge.execute().
     service_file = app / "plugin/conference/dist/js/hwmService.js"
@@ -1443,10 +1459,7 @@ def install_overrides(args, app):
     install_renderer_data(app)
     install_renderer_repairs(app)
     install_native_updates(app)
-    hook = app / HOOK
-    matches = re.findall(r"require\(['\"]([^'\"]*native/ffi)['\"]\)", hook.read_text(encoding="utf-8"))
-    require(len(matches) == 1 and (hook.parent / matches[0]).resolve() == (app / "native/ffi").resolve(),
-            f"library.js does not resolve app/native/ffi from its actual installed layout: {hook}")
+    verify_ffi_hook(app)
 
 
 def inventory(image):
@@ -1483,6 +1496,11 @@ def normalize_times(root, epoch):
 
 def prepare(args):
     require(shutil.which("readelf") is not None, "readelf is required for static ELF metadata inspection")
+    vendor = load_json(args.vendor_app / "package.json")
+    product = for_vendor(vendor)
+    build_product = parse_build(args.build_id)
+    require(not build_product or build_product["product"]["id"] == product["id"],
+            "Native build identity does not match the upstream product")
     inputs = [args.vendor_app, args.native_integration, args.conference, args.ffi_output, args.electron_out,
               args.native_libs, args.deps_prefix, args.electron_prefix, args.vendor_overrides,
               args.provider_inputs, args.sqlite_source, args.management_input, *args.extra_runtime_prefix]
@@ -1582,9 +1600,12 @@ def prepare(args):
     providers = providers_for(args)
     selections, host, glibc = install_closure(args.output, app, roots, providers, (*DLOPEN_ROOTS, *args.dlopen))
     install_licenses(args, app, providers, selections)
-    write_new(app / "native/launch-welink", LAUNCHER.encode(), executable=True)
+    write_new(app / "native/launch-welink",
+              LAUNCHER.replace("@NATIVE_PACKAGE@", product["packageName"]).encode(), executable=True)
     (args.output / "launch-welink").symlink_to("resources/app/native/launch-welink")
     metadata = {"format": FORMAT, "build": args.build_id, "platform": "linux", "arch": "ia32",
+                "product": product["id"],
+                "upstream": {"product": product["vendorProduct"], "version": product["vendorVersion"]},
                 "electron": "22.3.26", "node": "16.17.1",
                 "ffi": "4.0.3", "ref": "3.0.3", "checkerExclusions": [CHECKER],
                 "hostGlibcLibraries": host, "requiredGlibcVersions": glibc,
@@ -1674,7 +1695,9 @@ def finalize_locked(args):
     require(digest(args.manifest_dir / "native_integrity_manifest.h") == state["headerSha256"],
             "The compiled-in manifest header changed after prepare; no baseline regeneration is permitted")
     checker_sha = digest(args.checker)
-    info = native_elf(args.checker, ("tup_sqlite_init", "tup_sqlite_shutdown", "pedestal_integrity_execute", "pedestal_integrity_dispatch"))
+    info = native_elf(args.checker, ("tup_sqlite_init", "tup_sqlite_shutdown",
+                                    "pedestal_integrity_execute", "pedestal_integrity_dispatch",
+                                    "pedestal_integrity_read_asset", "pedestal_integrity_release_asset"))
     # The compiler must have embedded THIS baseline, not an older vendor checker
     # or a differently prepared native build. This reads bytes, never dlopens it.
     data = args.checker.read_bytes()

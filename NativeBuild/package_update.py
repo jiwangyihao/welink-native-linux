@@ -5,10 +5,16 @@ import base64
 import hashlib
 import json
 import inspect
+import importlib.util
 from pathlib import Path
 import stat
 import zlib
 from delta import apply_patch, literal_size, make_patch
+
+_spec = importlib.util.spec_from_file_location('package_native_product', Path(__file__).resolve().parent.parent / 'NativeIntegration/native_product.py')
+_product = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_product)
+parse_build, parse_metadata = _product.parse_build, _product.parse_metadata
 
 
 def inventory(root):
@@ -29,11 +35,21 @@ INSTALLER = r'''#!/usr/bin/env python3
 # This Source Code Form is subject to MPL-2.0: https://mozilla.org/MPL/2.0/
 # Patch context retains its upstream rights; the commercial base is not bundled.
 # native-update: __IDENTITY__
-import argparse,base64,fcntl,hashlib,json,os,shutil,signal,stat,subprocess,tempfile,zlib
+import argparse,base64,errno,fcntl,hashlib,json,os,re,shutil,signal,stat,subprocess,tempfile,zlib
 from pathlib import Path
 DATA = __DATA__
 metadata=json.loads(zlib.decompress(base64.b85decode(DATA)))
 sha=lambda data:hashlib.sha256(data).hexdigest()
+PRODUCTS = __PRODUCTS__
+
+__PRODUCT_HELPERS__
+
+identity=parse_build(metadata['build'])
+baseline=parse_build(metadata['baseBuild'])
+if (not identity or not baseline or identity['product']!=baseline['product'] or
+        identity['revision']<=baseline['revision'] or metadata['product']!=identity['product']['id']):
+    raise RuntimeError('Generated installer contains a cross-product identity or downgrade')
+product=identity['product']
 
 __APPLY_PATCH__
 
@@ -134,28 +150,34 @@ def main():
     parser.add_argument('--install-root',type=Path,help='Private side-by-side release root')
     parser.add_argument('--profile',type=Path,help='Explicit existing native profile')
     parser.add_argument('--preserve-defaults',action='store_true',help='Do not change any desktop/MIME defaults')
-    parser.add_argument('--desktop-id',choices=['hit-welink-native.desktop','cn.edu.hit.welink.native.desktop','cn.edu.hit.welink.native.apm.desktop'])
+    parser.add_argument('--desktop-id',choices=product['desktopIds']+[product['packageName']+'.apm.desktop'])
     parser.add_argument('--namespace-sandbox',action='store_true',help='APM only: retain verified non-setuid payload and require Chromium namespace sandbox')
     parser.add_argument('--progress-json',action='store_true',help='Emit real per-file JSON progress')
     args=parser.parse_args()
-    apm_package=os.environ.get('WELINK_NATIVE_APM_PACKAGE')
+    apm_package=os.environ.get('WELINK_NATIVE_APM_PACKAGE') or None
     if args.namespace_sandbox:
-        if (apm_package!='cn.edu.hit.welink.native.apm' or os.environ.get('IS_ACE_ENV')!='1' or
+        if (apm_package!=product['packageName']+'.apm' or os.environ.get('IS_ACE_ENV')!='1' or
                 os.environ.get('APM_PKG_NAME')!=apm_package):
             raise RuntimeError('--namespace-sandbox requires the matching Amber PM application context')
-    elif apm_package:
-        raise RuntimeError('APM installation requires the explicit --namespace-sandbox backend')
+    elif apm_package or os.environ.get('IS_ACE_ENV')=='1' or os.environ.get('APM_PKG_NAME'):
+        raise RuntimeError('APM installation requires the matching explicit --namespace-sandbox backend')
+    if args.desktop_id and args.desktop_id not in ([apm_package+'.desktop'] if apm_package else product['desktopIds']):
+        raise RuntimeError('Desktop identity belongs to another product or package')
     os.umask(0o077)
     def interrupted(_signal,_frame): raise InterruptedError('Installation canceled')
     signal.signal(signal.SIGTERM,interrupted)
     home=Path.home().resolve()
-    root=(args.install_root or home/('.local/opt/hit-welink-native-apm' if args.namespace_sandbox else '.local/opt')).absolute()
+    if args.profile:
+        assert_profile_product(args.profile.absolute(),product,apm_package,home=home)
+    root=(args.install_root or home/('.local/opt/'+product['stateName']+'-apm' if args.namespace_sandbox else '.local/opt')).absolute()
     old=(args.base_image or root/metadata['base']/'image').absolute(); dest=root/metadata['release']
     if not root.is_dir() or root.resolve()!=root or root.stat().st_uid!=os.getuid():
         raise RuntimeError('Installation root must be a user-owned real directory')
     if old.resolve()!=old or not old.is_dir(): raise RuntimeError('Required baseline is unavailable: '+str(old))
     if json.loads((old/'resources/app/native/build.json').read_text())['build']!=metadata['baseBuild']:
         raise RuntimeError('Baseline build differs from generated installer')
+    if parse_metadata(json.loads((old/'resources/app/native/build.json').read_bytes()),json.loads((old/'resources/app/package.json').read_bytes()))['product']!=product:
+        raise RuntimeError('Baseline vendor product differs from generated installer')
     if sha((old/'resources/app/native/lib/sqlite_plugin.dll.so').read_bytes())!=metadata['baseCheckerSha256']:
         raise RuntimeError('Baseline checker differs from generated installer')
     lock=os.open(root/'.native-image-install.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
@@ -222,14 +244,22 @@ def main():
     parser.add_argument('--desktop-installer', type=Path, required=True)
     args = parser.parse_args()
     old, new = inventory(args.base_image), inventory(args.image)
+    for name in ('native_product.js','native_product.py','native_products.json'):
+        if 'resources/app/native/'+name not in new or 'link' in new['resources/app/native/'+name]:
+            raise ValueError('Target image lacks its regular product runtime dependency: '+name)
     baseline = json.loads((args.base_image/'resources/app/native/build.json').read_text())['build']
     build = json.loads((args.image/'resources/app/native/build.json').read_text())['build']
+    base_identity, identity = parse_build(baseline), parse_build(build)
+    if (not base_identity or not identity or base_identity['product'] != identity['product'] or
+            identity['revision'] <= base_identity['revision']):
+        raise ValueError('Updates require a newer build of the same native product')
+    product = identity['product']
+    for image in (args.base_image, args.image):
+        metadata = json.loads((image / 'resources/app/native/build.json').read_bytes())
+        if parse_metadata(metadata, json.loads((image / 'resources/app/package.json').read_bytes()))['product'] != product:
+            raise ValueError('Image platform or vendor product differs from the native build identity')
     def release_name(value):
-        prefix = 'hit-native-linux-ia32-'
-        if not value.startswith(prefix): raise ValueError('Unexpected build identity')
-        result = 'hit-welink-native-' + value[len(prefix):]
-        if '/' in result or '\\' in result: raise ValueError('Invalid release name')
-        return result
+        return product['stateName'] + '-' + parse_build(value)['version']
     patches = {}
     for name, item in new.items():
         if 'link' in item or old.get(name) == item: continue
@@ -251,13 +281,16 @@ def main():
         patches[name] = {'base': old.get(name, {}).get('sha256'), 'size': len(data), 'operations': operations}
     metadata = {'base': release_name(baseline), 'release': release_name(build), 'inventory': new,
                 'patches': patches, 'removed': sorted(set(old) - set(new)),
-                'baseBuild': baseline, 'build': build,
+                'baseBuild': baseline, 'build': build, 'product': product['id'],
                 'baseCheckerSha256': old['resources/app/native/lib/sqlite_plugin.dll.so']['sha256'],
                 'desktopInstallerSha256': hashlib.sha256(args.desktop_installer.read_bytes()).hexdigest()}
     encoded = base64.b85encode(zlib.compress(json.dumps(metadata, separators=(',', ':')).encode(), 9)).decode()
     with args.output.open('x') as output:
         identity = {key: metadata[key] for key in ('baseBuild', 'build', 'baseCheckerSha256', 'desktopInstallerSha256')}
+        helpers = '\n\n'.join(inspect.getsource(function) for function in (_product.parse_version, parse_build, _product.for_vendor,
+                                                                         parse_metadata, _product.assert_profile_product))
         output.write(INSTALLER.replace('__APPLY_PATCH__', inspect.getsource(apply_patch))
+                     .replace('__PRODUCTS__', repr(_product.PRODUCTS)).replace('__PRODUCT_HELPERS__', helpers)
                      .replace('__IDENTITY__', json.dumps(identity, separators=(',', ':'))).replace('__DATA__', repr(encoded)))
     args.output.chmod(0o755)
     print(json.dumps({'installer': str(args.output), 'patches': len(patches), 'imageEntries': len(new),

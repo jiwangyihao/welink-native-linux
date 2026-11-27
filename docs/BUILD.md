@@ -2,7 +2,7 @@
 
 This repository contains the native port and build recipes, **not the commercial client**. `NativeBuild/full_build.py` obtains the exact pinned inputs from their publishers (or verifies lawfully supplied original archives), compiles the real native libraries/workers and FFI, prepares the application, builds its manifest-specific integrity checker, and finalizes a usable image. No existing client, extracted source cache, account, or developer workspace is a build prerequisite. Building and running proprietary inputs still requires the applicable rights; a successful build is not desktop or account acceptance.
 
-The release recipes below use the explicit identity `hit-native-linux-ia32-r45.18`. Do not substitute a stock x64 Electron build: the user-supplied cached bytecode requires the recorded ia32 Electron/V8 configuration. Source availability is not a claim that the obsolete Electron 22 runtime is secure for arbitrary content.
+The HIT examples below use `hit-native-linux-ia32-r45.18`; ordinary WeLink uses its separate `welink-native-linux-ia32-r46.N` identity and explicit input/override locks shown below. Do not substitute a stock x64 Electron build: the user-supplied cached bytecode requires the recorded ia32 Electron/V8 configuration. Source availability is not a claim that the obsolete Electron 22 runtime is secure for arbitrary content.
 
 ## Host prerequisites
 
@@ -24,9 +24,11 @@ Use a checkout path without whitespace for GNU make's existing source layout. Al
 ## Precompiled DEB and APM packages
 
 `Packaging/build_deb.py` builds an amd64 Debian package in the Spark/Deepin
-`/opt/apps/cn.edu.hit.welink.native` layout, with standard desktop/icon entries.
-It consumes a finalized image and the exact verified `image-inputs` directory;
-it does not compile on the end user's machine or require an existing native release.
+`/opt/apps/PACKAGE` layout, with standard desktop/icon entries. HIT uses
+`cn.edu.hit.welink.native`; ordinary WeLink uses `io.github.jiwangyihao.welink.native`.
+It consumes a finalized image and the exact verified `image-inputs` directory,
+derives the product from their identities, and rejects a conflicting `--product`.
+It does not compile on the end user's machine or require an existing native release.
 
 ```sh
 python3 Packaging/build_deb.py \
@@ -37,13 +39,17 @@ bash Packaging/build_apm.sh \
   --deb "$OUT/cn.edu.hit.welink.native_45.18-1_amd64.deb" --output "$OUT"
 ```
 
+For ordinary WeLink, pass `--product welink` to both builders and give the APM
+builder `io.github.jiwangyihao.welink.native_46.0-1_amd64.deb` for the `r46.0`
+release. Its launcher is `welink-native-standard`; HIT retains `welink-native`.
+
 The public seed contains first-party/open-source binaries and minimal adaptation
 recipes. Unchanged proprietary files and provider/model input bytes are references
 to hash-pinned lawful upstream inputs, never literal public payloads. New/changed
 proprietary executables and near-whole upstream replacement literals are rejected.
 Reconstruction must match every sealed image byte, link and executable mode.
 
-The ordinary package uses the existing protected SUID sandbox, installed by dpkg;
+The standard (non-APM) package uses the existing protected SUID sandbox, installed by dpkg;
 one bounded privileged helper copies only that trusted sandbox to a private user
 staging directory. Neither the full installer nor the application runs as root.
 APM selects Chromium's nested user-namespace backend for windows that request
@@ -56,7 +62,8 @@ APM has its own launcher, profile and release directory and must remain inside t
 container for warm activation, URLs, autostart and update/restart.
 
 First user launch asks for upstream-use authorization and can acquire the fixed
-inputs itself. For lawful offline inputs, run `welink-native-setup` with
+inputs itself. For lawful offline inputs, run `welink-native-setup` (HIT) or
+`welink-native-standard-setup` (ordinary WeLink) with
 `--accept-vendor-terms --vendor-installer FILE --hrtc-bundle FILE
 --background-archive FILE --background-license FILE`; `--no-launch` prepares and
 activates without opening WeLink. Do not run either entry as root. Package removal
@@ -81,11 +88,35 @@ python3 NativeBuild/full_build.py \
   --accept-vendor-terms --jobs 2
 ```
 
+For ordinary **WeLink 7.59.1**, use the ordinary locks rather than renaming a HIT image.
+Review the [Huawei WeLink download page](https://www.huaweicloud.com/product/welink-download.html)
+and applicable terms before accepting acquisition:
+
+```sh
+python3 NativeBuild/full_build.py \
+  --work "$PWD/.work/full-build-welink" \
+  --cache "$PWD/.inputs/full-build-archives" \
+  --input-lock NativeBuild/image-inputs.welink.lock.json \
+  --overrides-manifest NativeBuild/vendor-overrides.welink.json \
+  --build-id welink-native-linux-ia32-r46.0 \
+  --accept-vendor-terms --jobs 2
+```
+
+The ordinary lock pins installer **7.59.1.612** (embedded frontend **7.59.1**),
+317,204,456 bytes, SHA-256
+`8c702e5dd83fbb1e8c2ee6564be41212abc4dd3f2600fccba993b5a3856cf217`.
+Its original module definitions are acquired as data and included in the compiled
+native integrity manifest. The original main process's same-image
+`resources/bin/pedestal/wk_login.dll` identifier maps only to that verified
+`pedestal/config.json`; no Windows library is loaded and no Windows signature
+verification is claimed. Package, profile and update identities remain separate
+from HIT.
+
 Choose the build ID deliberately for the source/release being built. The default `--runtime-mode binary` uses the project's [published custom Electron dependency](https://github.com/jiwangyihao/welink-native-linux/releases/tag/runtime-electron-22.3.26-ia32-v1), verified against `NativeBuild/electron-runtime/runtime-binary.lock.json`. It does **not** claim to compile Chromium. It does compile this checkout's native implementations and genuine FFI addons. The dependency archive contains the open-source runtime and notices, not the commercial client, provider bundle, models, or account data.
 
 The command performs all of these required steps:
 
-1. Hash/size-verify the complete original HIT installer; use `innoextract` to obtain a fresh `app/resources/app` without executing Windows code.
+1. Hash/size-verify the selected original installer without executing Windows code: extract HIT with `innoextract`, or recover ordinary WeLink's pinned PE archive, ASAR and original module configuration using its explicit input lock.
 2. Acquire the exact HRTC chunk, MediaPipe archive, and original MediaPipe license; verify every required model/WASM/JavaScript asset against the existing manifest.
 3. Acquire the custom runtime archive and verify its source-lock/build-arguments identities; extract it freshly and normalize the distribution's `chrome-sandbox` filename to the assembler's `chrome_sandbox` input. Setuid bits are not imported from archives.
 4. Bootstrap pinned compiler/sysroots, native dependencies, JSON-C and SQLite3MC, FFI source archives/notices, runtime packages, and a fresh locked meeting-management npm tree. No npm lifecycle scripts or package maintainer scripts are run.
@@ -139,6 +170,7 @@ python3 NativeBuild/full_build.py \
 Each local flag is optional and only replaces acquisition of that exact artifact. Files are copied into the archive cache and reverified; arbitrary already-extracted vendor/runtime directories are not accepted. The runtime archive must match the project's binary lock, not a stock Electron download. Public compiler/dependency/npm inputs are still acquired normally. If the pinned original is no longer lawfully available, the build fails honestly; there is no dummy provider, empty model replacement, “skip verification”, or silently upgraded baseline.
 
 For acquisition without compilation, use `python3 NativeBuild/acquire_image_inputs.py --output NEW_DIRECTORY --cache ARCHIVE_CACHE --accept-vendor-terms` with the same vendor/provider local-file options. It produces `vendor-app/`, `providers/` and the input lock copy, without executing the installer or starting the application.
+For ordinary WeLink, also pass `--input-lock NativeBuild/image-inputs.welink.lock.json`; the default lock continues to select HIT.
 
 
 ## Clean source-only smoke

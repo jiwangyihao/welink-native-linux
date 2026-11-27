@@ -118,7 +118,7 @@ async function rendererProof(input) {
     input.ordinary ? '_publicFunc' : '_commonFile_logic_publicFunc__WEBPACK_IMPORTED_MODULE_0__',
     '"use strict";let tupLib=null;return (' + source.slice(begin, end + 2) + ');');
   const environment = () => Promise.resolve({ ffiPath: input.ffi });
-  const load = factory(window, input.ordinary ? { platform: process.platform, resourcesPath: path.dirname(input.appRoot) } : process,
+  const load = factory(window, input.ordinary ? { platform: process.platform, resourcesPath: path.resolve(input.pedestal, '../..') } : process,
     path, 'contact_sqlite_plugin.dll', console, { logRootPath: input.logs },
     input.ordinary ? { getEnvInfo: environment } : { bz: environment });
   let lib;
@@ -221,7 +221,9 @@ async function rendererProof(input) {
     lib.SqliteRecvMsgImport(JSON.stringify({ cmd: 15, sno: cancelledSno, param: { _matchinfo: { keytype: 0, match_value: '' } } }));
     const beforeUnload = callbacks;
     window.dispatchEvent(new Event('beforeunload'));
-    assert.deepEqual(events, ['start', 'stop'], 'Void shutdown returns null through ffi-napi');
+    assert.deepEqual(events, ['start'], 'A cancellable close must retain the native contact owner');
+    window.dispatchEvent(new Event('unload'));
+    assert.deepEqual(events, ['start', 'stop'], 'Actual document retirement must stop native callbacks');
     native.stopAll();
     assert.deepEqual(events, ['start', 'stop'], 'stopAll must be idempotent after void shutdown');
     await delay(100);
@@ -264,8 +266,8 @@ async function rendererProof(input) {
   const ordinary = fs.existsSync(path.join(bundleRoot, 'plugin/contact/dist/js/994.chunk.js'));
   const loaders = ordinary ? ['plugin/contact/dist/js/994.chunk.js'] : LOADERS;
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'welink-contact-renderer-'));
-  for (const directory of ['runtime', 'fixture', 'fixture/pedestal', 'kmc', 'logs']) fs.mkdirSync(path.join(root, directory));
-  fs.symlinkSync(nativeRoot, path.join(root, 'fixture/native'), 'dir');
+  for (const directory of ['runtime', 'fixture', 'fixture/app', 'fixture/app/pedestal', 'kmc', 'logs']) fs.mkdirSync(path.join(root, directory));
+  fs.symlinkSync(nativeRoot, path.join(root, 'fixture/app/native'), 'dir');
   for (const name of ['kmcStore.dat', 'kmcStore_bak.dat']) fs.copyFileSync(path.join(seed, name), path.join(root, 'kmc', name));
   app.setPath('userData', path.join(root, 'runtime'));
   app.commandLine.appendSwitch('js-flags', '--expose-gc');
@@ -281,11 +283,14 @@ async function rendererProof(input) {
         ordinary, appRoot: bundleRoot,
         active: ACTIVE, bundle: path.join(bundleRoot, relative), native: path.join(nativeRoot, 'ffi.js'),
         ffi: path.join(ffiRoot, 'ffi-napi'), ref: path.join(ffiRoot, 'node_modules/ref-napi'),
-        pedestal: path.join(root, 'fixture/pedestal'), logs: path.join(root, 'logs'),
+        pedestal: path.join(root, 'fixture/app/pedestal'), logs: path.join(root, 'logs'),
         kmc: path.join(root, 'kmc'), database, account: 'contact-renderer-' + index
       };
       results.push(await window.webContents.executeJavaScript('(' + rendererProof.toString() + ')(' + JSON.stringify(input) + ')'));
     }
-    console.log(JSON.stringify({ passed: true, root, assembledImage: imageApp, results }));
+    const report = { passed: true, root, assembledImage: imageApp, results };
+    if (process.env.WELINK_TEST_OUTPUT)
+      fs.writeFileSync(path.join(process.env.WELINK_TEST_OUTPUT, 'result.json'), JSON.stringify(report, null, 2) + '\n', { mode: 0o600 });
+    console.log(JSON.stringify(report));
   } finally { if (!window.isDestroyed()) window.destroy(); }
 })().then(() => app.exit(0), error => { console.error(error.stack || error); app.exit(1); });

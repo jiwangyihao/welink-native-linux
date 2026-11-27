@@ -2,9 +2,18 @@
 
 ## Build identity and publication boundary
 
-Native versions are `r45.N`; compare the final component numerically. Every image
-has a `hit-native-linux-ia32-r45.N` identity and a manifest-specific integrity
-checker. Follow [BUILD.md](BUILD.md) for the clean-input build entry point.
+Native versions and build identities are product-specific:
+
+| Product | Native version | Build identity |
+| --- | --- | --- |
+| HIT APP 7.47.6 | `r45.N` | `hit-native-linux-ia32-r45.N` |
+| Ordinary WeLink 7.59.1 | `r46.N` | `welink-native-linux-ia32-r46.N` |
+
+Compare the final component numerically within the same product only. Package,
+profile, desktop and channel identities come from
+`NativeIntegration/native_products.json`; never relabel one product as the other.
+Every image has a manifest-specific integrity checker. Follow
+[BUILD.md](BUILD.md) for the clean-input build entry point.
 Prepare immutable assets, compile their real checker, then finalize the image.
 Keep the previous image intact.
 
@@ -31,8 +40,9 @@ Each release publishes:
 
 - `native-update.json`: exact UTF-8 JSON bytes, format 1.
 - `native-update.sig`: base64 Ed25519 signature over those exact bytes.
-- `install-r45.N-from-r45.M.py`: one generated installer per exact supported
-  baseline, bound to its build ID and `native/lib/sqlite_plugin.dll.so` SHA256.
+- `install-VERSION-from-BASE_VERSION.py`: one generated installer per exact
+  supported same-product baseline, bound to its build ID and
+  `native/lib/sqlite_plugin.dll.so` SHA256.
 - `install_desktop.py`: the matching desktop integration implementation.
 - For fresh-install package releases: `install.sh`, the standard and APM `.deb`
   assets, `native-packages.json`, and `native-packages.sig` as described below.
@@ -41,14 +51,23 @@ The signed manifest includes `version`, `build`, full `sourceCommit`, all
 installer names/sizes/SHA256s/base checker hashes, and the integration
 name/size/SHA256. Tags, target identity, exact baseline, sizes and names must
 match. Duplicate/ambiguous entries, downgrades, unsafe paths and unsigned assets
-are rejected. Routine discovery reads the static `releases/latest/download/native-update.json` asset, not the rate-limited REST API. The discovered native tag selects a canonical tag manifest and signature; the two manifest byte streams must match, and the Ed25519 signature is required even when reporting `current`. Executable URLs never come from response data: downloads are constructed from this repository and tag. HTTPS redirects are limited to the explicit GitHub release/tag and release-asset hosts, with bounded count and ordinary TLS.
+are rejected. Routine discovery reads the product-specific static channel from
+`NativeIntegration/native_products.json`, not the rate-limited REST API. HIT uses
+`releases/latest/download/native-update.json`; ordinary WeLink uses
+`releases/download/welink-native-channel/native-update.json`. The discovered native
+tag selects a canonical tag manifest and signature; the two manifest byte streams
+must match, and the Ed25519 signature is required even when reporting `current`.
+Executable URLs never come from response data: downloads are constructed from
+this repository and tag. HTTPS redirects are limited to the explicit GitHub
+release/tag and release-asset hosts, with bounded count and ordinary TLS.
 
 ## Generate and sign a release
 
 `BASE` is the exact supported installed image, `IMAGE` the finalized target,
-`OUT` a new private output directory, and `VERSION`/`BASE_VERSION` their `r45.N`
-versions. Repeat packaging for each supported baseline; never relabel an
-existing image or substitute a checker from another build.
+`OUT` a new private output directory, and `VERSION`/`BASE_VERSION` their same-product
+native versions (`r45.N` for HIT or `r46.N` for ordinary WeLink). Repeat packaging
+for each supported baseline; never relabel an existing image or substitute a
+checker from another build.
 
 ```sh
 mkdir -p "$OUT"
@@ -80,7 +99,21 @@ refuses a mismatched target or integration hash and validates every manifest
 entry with the same protocol used by the client. Do not modify JSON whitespace
 or assets after signing.
 
-Release names and notes are included in the signed manifest. Publish the verified stable native release as GitHub's latest release; keep runtime-dependency releases marked `--latest=false`. A missing, inconsistent or invalid signed channel is an error, never a claim that the installed application is current.
+For a product's first release, there is no supported installed baseline. Do not
+invent one or run `package_update.py` against another product. Invoke the signer
+without `--installer`; its authenticated manifest contains `installers: []`.
+This permits truthful signed discovery of the current release, not an upgrade
+offer without an exact baseline. Hash `install_desktop.py`, `native-update.json`
+and `native-update.sig` without an absent `install-*.py` glob, and provide the
+separately verified fresh-install packages below.
+
+Release names and notes are included in the signed manifest. Only a verified
+stable HIT release may become GitHub's latest release. Publish ordinary WeLink
+and runtime-dependency releases with `--latest=false`. After verifying an
+ordinary release, copy its exact signed manifest and signature to the
+`welink-native-channel` release, also marked `--latest=false`; never reserialize
+the signed bytes. A missing, inconsistent or invalid signed channel is an error,
+never a claim that the installed application is current.
 
 ## Fresh-install package assets
 
@@ -123,8 +156,9 @@ describe these as offline commercial repacks or as store-approved submissions.
 ## Publish
 
 ```sh
+shopt -s nullglob
 gh release create "$VERSION" --repo jiwangyihao/welink-native-linux \
-  --target "$SOURCE_COMMIT" --draft \
+  --target "$SOURCE_COMMIT" --draft --latest=false \
   --title "Native Linux $VERSION" --notes-file "$RELEASE_NOTES" \
   "$OUT"/install-*.py "$OUT/install_desktop.py" \
   "$OUT/native-update.json" "$OUT/native-update.sig" "$OUT/SHA256SUMS"

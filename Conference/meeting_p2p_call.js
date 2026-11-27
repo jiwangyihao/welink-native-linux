@@ -43,6 +43,10 @@ function normalizeP2p(params, context) {
     throw failure('INVALID_PARAMS', 'P2P requires original cmd63 parameters and authenticated self identity');
   if (params.call_type !== 0 && params.call_type !== 1)
     throw failure('INVALID_PARAMS', 'call_type must be 0 (audio) or 1 (video)');
+  if (params.restriction !== undefined && (!Number.isInteger(params.restriction) || params.restriction < 0 || params.restriction > 2))
+    throw failure('INVALID_PARAMS', 'Ordinary call-in restriction must be an explicit supported integer (0, 1 or 2)');
+  if (params.disconnectAudio !== undefined && typeof params.disconnectAudio !== 'boolean')
+    throw failure('INVALID_PARAMS', 'Audio disconnection must be an explicit boolean');
   const users = params.user_info;
   if (!object(users) || !object(users.caller_info) || !object(users.callee_info))
     throw failure('INVALID_PARAMS', 'user_info.caller_info and user_info.callee_info are required');
@@ -75,6 +79,7 @@ function normalizeP2p(params, context) {
     throw failure('INVALID_PARAMS', 'The native conference prompt language must be zh-CN or en-US');
   return {
     callerInfo, calleeInfo, mediaType: params.call_type, callRequestId,
+    ...(params.disconnectAudio === undefined ? {} : { disconnectAudio: params.disconnectAudio }),
     body: {
       conferenceType: 0, subject: string(context.subject, 'subject', 384), groupuri: '',
       // Audio calls still create the native 0x13 capability mask. Only the
@@ -83,7 +88,8 @@ function normalizeP2p(params, context) {
       timeZoneID: string(context.timeZoneID === undefined ? '56' : context.timeZoneID, 'timeZoneID', 15),
       language, isAutoRecord: 0, recordType: 0, vmrFlag: 0, vmrID: '',
       attendees: [attendee(callerInfo, 1, 0), attendee(calleeInfo, 0, 1)],
-      confConfigInfo: { isAutoMute: false, isHardTerminalAutoMute: false }
+      confConfigInfo: { isAutoMute: false, isHardTerminalAutoMute: false,
+        ...(params.restriction === undefined ? {} : { callInRestriction: params.restriction }) }
     }
   };
 }
@@ -238,7 +244,8 @@ function createP2pCalls({ beginCreate, joinCaller, endConference, emit, now = Da
   function dispatchJoin(call) {
     call.phase = 'joining_caller';
     const context = { ...call.context, attemptId: call.id, conferenceID: call.created.conferenceID,
-      isVideo: call.normalized.mediaType === 1, callerInfo: call.normalized.callerInfo };
+      isVideo: call.normalized.mediaType === 1, callerInfo: call.normalized.callerInfo,
+      ...(call.normalized.disconnectAudio === undefined ? {} : { disconnectAudio: call.normalized.disconnectAudio }) };
     // Defer promise settlement, including synchronous provider failure, so the
     // create result remains distinct from the later join-failure record.
     let admission;

@@ -29,6 +29,7 @@ function download({ net, session, url, signal, filename, size, sha256, limit, ti
     function cancel() { finish(failure('ECANCELED', 'Native update canceled. The running image and profile were not changed.')); }
     try {
       if (!Number.isSafeInteger(maximum) || maximum <= 0) throw failure('EINVAL', 'Missing download size limit.');
+      redirectUrl(url, url);
       if (signal && signal.aborted) { cancel(); return; }
       if (signal) signal.addEventListener('abort', cancel, { once: true });
       if (filename) { fd = fs.openSync(filename, 'wx', 0o600); created = true; }

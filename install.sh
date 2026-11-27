@@ -4,14 +4,17 @@ set -euo pipefail
 
 usage() {
     cat <<'USAGE'
-Usage: bash install.sh [--apm] [--version r45.N] [--verify-only]
+Usage: bash install.sh [--product hit|welink] [--apm] [--version r45.N|r46.N] [--verify-only]
        bash install.sh --help
 
 Install the signed Linux amd64 package from jiwangyihao/welink-native-linux.
-The default is the normal DEB at r45.18; --apm selects the separate APM package.
-Only canonical r45.N releases are accepted (no leading zeroes in N).
+The default remains the HIT DEB at r45.18. --product welink selects the ordinary
+signed WeLink channel; --apm selects that product's isolated APM package.
+Explicit canonical r45.N/r46.N versions select their product unless --product
+was supplied, in which case the product must match. No leading zeroes in N.
 
   --apm           Use sudo apm install instead of sudo apt-get install.
+  --product ID    Select hit or welink; ordinary defaults to its signed channel.
   --version TAG   Select an explicit release, for example r45.18.
   --verify-only   Download and authenticate the selected package, print its
                   SHA256 and size, then remove downloads without installing.
@@ -35,6 +38,8 @@ fail() {
 
 version=r45.18
 version_set=0
+product=hit
+product_set=0
 kind=deb
 verify_only=0
 while (( $# )); do
@@ -42,6 +47,13 @@ while (( $# )); do
         --help) usage; exit 0 ;;
         --apm) kind=apm; shift ;;
         --verify-only) verify_only=1; shift ;;
+        --product)
+            if (( $# < 2 || product_set )); then fail '--product requires one value and may appear only once.'; fi
+            [[ $2 == hit || $2 == welink ]] || fail 'Product must be hit or welink.'
+            product=$2
+            product_set=1
+            shift 2
+            ;;
         --version)
             if (( $# < 2 || version_set )); then
                 printf 'Error: --version requires one value and may appear only once.\n' >&2
@@ -54,12 +66,16 @@ while (( $# )); do
         *) printf 'Error: Unknown argument: %s\n' "$1" >&2; usage >&2; exit 2 ;;
     esac
 done
-if [[ ! $version =~ ^r45\.(0|[1-9][0-9]{0,15})$ ]]; then
-    fail 'Version must be a canonical r45.N release, for example r45.18.'
-fi
-revision=${version#r45.}
-if (( 10#$revision > 9007199254740991 )); then
-    fail 'Release revision exceeds the supported exact-integer range.'
+if (( version_set )); then
+    [[ $version =~ ^r(45|46)\.(0|[1-9][0-9]{0,15})$ ]] || fail 'Version must be a canonical r45.N or r46.N release.'
+    selected=hit
+    [[ ${BASH_REMATCH[1]} == 45 ]] || selected=welink
+    (( ! product_set )) || [[ $product == "$selected" ]] || fail 'Release belongs to a different product.'
+    product=$selected
+    revision=${version#*.}
+    (( 10#$revision <= 9007199254740991 )) || fail 'Release revision exceeds the supported exact-integer range.'
+elif [[ $product == welink ]]; then
+    version=
 fi
 if (( EUID == 0 && ! verify_only )); then
     fail 'Run as your desktop user without sudo. Only --verify-only is allowed as root.'
@@ -71,7 +87,7 @@ require_command() {
         exit 127
     fi
 }
-for program in curl python3 openssl dpkg uname mktemp rm mv cat; do
+for program in curl python3 openssl dpkg dpkg-deb dpkg-query uname mktemp rm mv cat; do
     require_command "$program"
 done
 system=$(uname -s)
@@ -120,16 +136,49 @@ for directory in ("/", "/tmp"):
 PY
 work_dir=$(mktemp -d -- /tmp/welink-native-install.XXXXXXXXXX)
 
-base_url="https://github.com/jiwangyihao/welink-native-linux/releases/download/$version"
 download() {
-    printf 'Downloading %s from release %s...\n' "$1" "$version"
-    # Ignore curlrc, forbid non-TLS initial/redirect URLs, and never use manifest URLs.
-    curl --disable --fail --silent --show-error --location \
-        --proto '=https' --proto-redir '=https' --tlsv1.2 --max-redirs 5 \
-        --max-filesize "$3" --output "$2" "$base_url/$1"
+    printf 'Downloading %s for %s...\n' "$1" "$product"
+    # Validate every redirect before requesting it; only the exact repository
+    # entry point and GitHub's release asset CDN hosts are allowed.
+    python3 -I - "$base_url/$1" "$2" "$3" <<'DOWNLOAD'
+from pathlib import Path
+import re
+import subprocess
+import sys
+from urllib.parse import urljoin, urlsplit
+
+initial, destination, maximum = sys.argv[1:]
+url = initial
+headers = Path(destination + '.headers')
+for attempt in range(6):
+    parsed = urlsplit(url)
+    channel_redirect = (initial.startswith('https://github.com/jiwangyihao/welink-native-linux/releases/download/welink-native-channel/') and
+        re.fullmatch(r'/jiwangyihao/welink-native-linux/releases/download/r46\.(0|[1-9][0-9]*)/native-update\.(json|sig)', parsed.path) and
+        parsed.path.rsplit('/', 1)[-1] == initial.rsplit('/', 1)[-1] and not parsed.query)
+    if (parsed.scheme != 'https' or parsed.username or parsed.password or parsed.port or parsed.fragment or
+            parsed.hostname not in ('github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com') or
+            parsed.hostname == 'github.com' and url != initial and not channel_redirect):
+        sys.exit('Error: Release redirected outside the exact product/repository HTTPS boundary.')
+    subprocess.run(['curl', '--disable', '--fail', '--silent', '--show-error', '--proto', '=https',
+                    '--tlsv1.2', '--max-filesize', maximum, '--dump-header', str(headers),
+                    '--output', destination, url], check=True)
+    blocks = re.split(rb'\r?\n\r?\n', headers.read_bytes())
+    response = next((block for block in reversed(blocks) if block.startswith(b'HTTP/')), b'')
+    lines = response.decode('iso-8859-1').splitlines()
+    status = int(lines[0].split()[1]) if lines else 0
+    if status == 200:
+        if not 0 < Path(destination).stat().st_size <= int(maximum):
+            sys.exit('Error: Release download size is outside the allowed range.')
+        headers.unlink()
+        break
+    locations = [line.partition(':')[2].strip() for line in lines[1:] if line.lower().startswith('location:')]
+    if status not in (301, 302, 303, 307, 308) or len(locations) != 1 or attempt == 5:
+        sys.exit('Error: Invalid release HTTP response or redirect chain.')
+    url = urljoin(url, locations[0])
+else:
+    sys.exit('Error: Too many release redirects.')
+DOWNLOAD
 }
-download native-packages.json "$work_dir/native-packages.json" 65536
-download native-packages.sig "$work_dir/native-packages.sig" 89
 cat > "$work_dir/trusted-public-key.pem" <<'PUBLIC_KEY'
 -----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEA9h/lwDPg2F8O9Us+A5JwlKw3d4eOUo5XmghfNRZpc70=
@@ -137,16 +186,17 @@ MCowBQYDK2VwAyEA9h/lwDPg2F8O9Us+A5JwlKw3d4eOUo5XmghfNRZpc70=
 PUBLIC_KEY
 
 # Decode only the signature here. No descriptor is consumed before verification.
-python3 -I - "$work_dir/native-packages.json" "$work_dir/native-packages.sig" \
-    > "$work_dir/native-packages.sig.bin" <<'PY'
+verify_manifest() {
+local prefix=$1 maximum=${2:-65536}
+python3 -I - "$prefix.json" "$prefix.sig" "$maximum" > "$prefix.sig.bin" <<'PY'
 import base64
 import pathlib
 import re
 import sys
 
-manifest, signature = map(pathlib.Path, sys.argv[1:])
-if not 0 < manifest.stat().st_size <= 65536:
-    sys.exit("Error: Package manifest must be nonempty and at most 65536 bytes.")
+manifest, signature = map(pathlib.Path, sys.argv[1:3])
+if not 0 < manifest.stat().st_size <= int(sys.argv[3]):
+    sys.exit("Error: Signed manifest size is outside the allowed range.")
 if signature.stat().st_size != 89:
     sys.exit("Error: Invalid Ed25519 signature length.")
 encoded = signature.read_bytes()
@@ -158,16 +208,51 @@ if len(signature_bytes) != 64 or base64.b64encode(signature_bytes) + b"\n" != en
 sys.stdout.buffer.write(signature_bytes)
 PY
 if openssl pkeyutl -verify -pubin -inkey "$work_dir/trusted-public-key.pem" \
-    -rawin -in "$work_dir/native-packages.json" \
-    -sigfile "$work_dir/native-packages.sig.bin" >/dev/null; then
+    -rawin -in "$prefix.json" \
+    -sigfile "$prefix.sig.bin" >/dev/null; then
     :
 else
     status=$?
     printf 'Error: Publisher signature verification failed; nothing was installed. OpenSSL with Ed25519/-rawin support (3 or newer) is required.\n' >&2
     exit "$status"
 fi
+}
 
-python3 -I - "$work_dir/native-packages.json" "$version" "$kind" \
+channel_commit=
+if [[ -z $version ]]; then
+    base_url=https://github.com/jiwangyihao/welink-native-linux/releases/download/welink-native-channel
+    download native-update.json "$work_dir/channel.json" 262144
+    download native-update.sig "$work_dir/channel.sig" 89
+    verify_manifest "$work_dir/channel" 262144
+    python3 -I - "$work_dir/channel.json" > "$work_dir/channel-identity" <<'PY'
+import json, pathlib, re, sys
+def unique(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value: raise ValueError('Duplicate channel field')
+        value[key] = item
+    return value
+value = json.loads(pathlib.Path(sys.argv[1]).read_bytes(), object_pairs_hook=unique,
+                   parse_constant=lambda value: (_ for _ in ()).throw(ValueError('Invalid JSON constant')))
+version = value.get('version', '')
+match = re.fullmatch(r'r46\.(0|[1-9][0-9]*)', version)
+if (type(value.get('format')) is not int or value['format'] != 1 or not match or
+        int(match[1]) > 9007199254740991 or value.get('build') != 'welink-native-linux-ia32-' + version or
+        not re.fullmatch(r'[a-f0-9]{40}', value.get('sourceCommit', ''))):
+    sys.exit('Error: Signed channel does not identify a canonical ordinary WeLink release.')
+print(version)
+print(value['sourceCommit'])
+PY
+    mapfile -t channel < "$work_dir/channel-identity"
+    version=${channel[0]}
+    channel_commit=${channel[1]}
+fi
+base_url="https://github.com/jiwangyihao/welink-native-linux/releases/download/$version"
+download native-packages.json "$work_dir/native-packages.json" 65536
+download native-packages.sig "$work_dir/native-packages.sig" 89
+verify_manifest "$work_dir/native-packages"
+
+python3 -I - "$work_dir/native-packages.json" "$version" "$kind" "$product" "$channel_commit" \
     > "$work_dir/selected-package" <<'PY'
 import json
 import pathlib
@@ -192,7 +277,7 @@ def reject_constant(value):
     raise ValueError("Non-JSON numeric constant")
 
 
-filename, version, selected_kind = sys.argv[1:]
+filename, version, selected_kind, product, channel_commit = sys.argv[1:]
 try:
     manifest = json.loads(pathlib.Path(filename).read_bytes().decode("utf-8"),
                           object_pairs_hook=unique_object, parse_constant=reject_constant)
@@ -204,12 +289,15 @@ if type(manifest["format"]) is not int or manifest["format"] != 1 or manifest["v
     fail("The signed package manifest format or release does not match.")
 if type(manifest["sourceCommit"]) is not str or re.fullmatch(r"[a-f0-9]{40}", manifest["sourceCommit"]) is None:
     fail("Invalid signed source commit.")
+if channel_commit and manifest['sourceCommit'] != channel_commit:
+    fail("Versioned package and signed product channel source identities differ.")
 if type(manifest["packages"]) is not list or len(manifest["packages"]) != 2:
     fail("The signed manifest must contain exactly one DEB and one APM package.")
 debian_version = version[1:] + "-1"
+package_name = 'cn.edu.hit.welink.native' if product == 'hit' else 'io.github.jiwangyihao.welink.native'
 expected_assets = {
-    "deb": "cn.edu.hit.welink.native_" + debian_version + "_amd64.deb",
-    "apm": "cn.edu.hit.welink.native.apm_" + debian_version + "-apm_amd64.deb",
+    "deb": package_name + "_" + debian_version + "_amd64.deb",
+    "apm": package_name + ".apm_" + debian_version + "-apm_amd64.deb",
 }
 packages = {}
 for item in manifest["packages"]:
@@ -250,6 +338,56 @@ with package.open("rb") as stream:
 if hash_value.hexdigest() != expected_hash:
     sys.exit("Error: Downloaded package SHA256 does not match the signed manifest; nothing was installed.")
 PY
+python3 -I - "$package_path" "$product" "$version" "$kind" "$work_dir/native-packages.json" <<'PY'
+import hashlib, json, pathlib, subprocess, sys, tarfile
+filename, product, version, kind, manifest_path = sys.argv[1:]
+package = 'cn.edu.hit.welink.native' if product == 'hit' else 'io.github.jiwangyihao.welink.native'
+prefix = 'hit-native-linux-ia32-' if product == 'hit' else 'welink-native-linux-ia32-'
+lock_name = 'image-inputs.lock.json' if product == 'hit' else 'image-inputs.welink.lock.json'
+name = package + ('.apm' if kind == 'apm' else '')
+debian_version = version[1:] + '-1' + ('-apm' if kind == 'apm' else '')
+metadata = subprocess.check_output(['dpkg-deb', '--show', '--showformat=${Package}\n${Version}\n${Architecture}\n', filename], text=True)
+if metadata != name + '\n' + debian_version + '\namd64\n':
+    sys.exit('Error: Authenticated package control identity does not match the selected product/release.')
+root = ('var/lib/apm/' + name + '/files/core/' if kind == 'apm' else '') + 'opt/apps/' + package + '/files/'
+names = {root + 'seed.json', root + 'payload/resources/app/native/build.json', root + 'tools/' + lock_name}
+found = {}
+with subprocess.Popen(['dpkg-deb', '--fsys-tarfile', filename], stdout=subprocess.PIPE) as process:
+    with tarfile.open(fileobj=process.stdout, mode='r|') as archive:
+        for item in archive:
+            path = item.name.removeprefix('./')
+            if path in names:
+                if path in found or not item.isfile() or not 0 < item.size <= 16 * 1024 * 1024:
+                    sys.exit('Error: Invalid package recipe identity record.')
+                found[path] = archive.extractfile(item).read()
+    process.stdout.close()
+    if process.wait() != 0:
+        sys.exit('Error: Cannot inspect authenticated package recipe.')
+if set(found) != names:
+    sys.exit('Error: Missing authenticated package recipe identity.')
+seed = json.loads(found[root + 'seed.json'])
+build_bytes = found[root + 'payload/resources/app/native/build.json']
+build = json.loads(build_bytes)
+manifest = json.loads(pathlib.Path(manifest_path).read_bytes())
+if (seed.get('format') != 1 or seed.get('version') != version or seed.get('product', product) != product or
+        seed.get('build') != prefix + version or build.get('build') != prefix + version or
+        seed.get('sourceCommit') != manifest['sourceCommit']):
+    sys.exit('Error: Authenticated recipe does not match the selected product/release/source.')
+record = seed['files']['resources/app/native/build.json']
+if record.get('source') != 'payload' or record.get('size') != len(build_bytes) or record.get('sha256') != hashlib.sha256(build_bytes).hexdigest():
+    sys.exit('Error: Authenticated build bytes do not match the recipe.')
+vendor = json.loads(found[root + 'tools/' + lock_name])['vendor']
+expected = ('HIT APP', '7.47.6') if product == 'hit' else ('WeLink', '7.59.1')
+if (vendor.get('product'), vendor.get('packageVersion')) != expected:
+    sys.exit('Error: Authenticated recipe acquisition lock belongs to another upstream product.')
+if (build.get('platform') != 'linux' or build.get('arch') != 'ia32' or
+        (product != 'hit' or 'product' in build) and build.get('product') != product):
+    sys.exit('Error: Authenticated native platform/product metadata is inconsistent.')
+if product != 'hit' or 'upstream' in build:
+    upstream = build.get('upstream')
+    if not isinstance(upstream, dict) or (upstream.get('product'), upstream.get('version')) != expected:
+        sys.exit('Error: Authenticated native upstream metadata is inconsistent.')
+PY
 printf 'Authenticated %s (%s bytes, SHA256 %s).\n' "$asset" "$size" "$sha256"
 if (( verify_only )); then
     printf 'Verification complete; no package manager was invoked. Temporary downloads will be removed.\n'
@@ -282,6 +420,16 @@ PY
     )
     mv -- "$package_path" "$apm_dir/$asset"
     package_path="$apm_dir/$asset"
+fi
+package_name=cn.edu.hit.welink.native
+[[ $product == hit ]] || package_name=io.github.jiwangyihao.welink.native
+package_version=${version#r}-1
+if [[ $kind == apm ]]; then package_name+=.apm; package_version+=-apm; fi
+# The package's control, seed and acquisition identities were checked above,
+# before --verify-only can succeed or a package manager can receive any bytes.
+installed_version=$(dpkg-query -W -f='${Version}' "$package_name" 2>/dev/null) || installed_version=
+if [[ -n $installed_version ]] && ! dpkg --compare-versions "$package_version" ge "$installed_version"; then
+    fail 'Refusing to downgrade the installed product.'
 fi
 printf 'Installing the authenticated package with sudo %s install...\n' "$manager"
 sudo -- "$manager" install "$package_path"

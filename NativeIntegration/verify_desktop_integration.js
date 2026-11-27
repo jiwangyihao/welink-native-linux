@@ -13,11 +13,19 @@ const { spawn, execFileSync } = require('node:child_process');
 const { once } = require('node:events');
 const root = process.env.WELINK_DESKTOP_QA_ROOT;
 assert(root && process.env.WELINK_DESKTOP_QA_ISOLATED === '1', 'Use the private namespace runner');
-const image = path.join(root, 'releases/hit-welink-native-r45.8/image');
-const alternateImage = path.join(root, 'releases/hit-welink-native-r45.8-routing-fixture/image');
+const { parseBuild, forVendor } = require('./native_product');
+const identity = parseBuild(JSON.parse(fs.readFileSync(path.join(root, 'image-identity.json'), 'utf8')).build);
+assert(identity, 'Fixture requires a canonical native image identity');
+const product = identity.product;
+const release = product.stateName + '-' + identity.version;
+const image = path.join(root, 'releases', release, 'image');
+const alternateImage = path.join(root, 'releases', release + '-routing-fixture', 'image');
+assert.deepEqual(forVendor(JSON.parse(fs.readFileSync(path.join(image, 'resources/app/package.json'), 'utf8'))), product);
+assert.equal(parseBuild(JSON.parse(fs.readFileSync(path.join(image, 'resources/app/native/build.json'), 'utf8')).build).version, identity.version);
+const desktopId = product.id === 'hit' ? 'hit-welink-native.desktop' : product.packageName + '.desktop';
 const installer = path.join(root, 'install_desktop.py');
 const output = path.join(root, 'evidence');
-const results = { urls: [], opacity: [], teardown: [], boundaries: [
+const results = { urls: [], startup: [], opacity: [], teardown: [], boundaries: [
   'No external network or existing user state is accessible.',
   'URL delivery proves the genuine renderer handler/consent queue, not authenticated meeting admission.',
   'X11 property readback proves opacity requests; a compositor must honor that EWMH hint to render translucency.',
@@ -41,26 +49,26 @@ async function until(probe, label, timeout = 45000) {
 function environment(home) {
   return { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, '.config'),
     XDG_DATA_HOME: path.join(home, '.local/share'), XDG_CACHE_HOME: path.join(home, '.cache'),
-    WELINK_NATIVE_PROFILE_DIR: path.join(home, '.local/share/hit-welink-native/profile') };
+    WELINK_NATIVE_PROFILE_DIR: path.join(home, '.local/share', product.stateName, 'profile') };
 }
 
 function install(home, selectedImage = image) {
   fs.mkdirSync(home, { recursive: true, mode: 0o700 });
   const env = environment(home);
-  execFileSync('python3', [installer, '--image', selectedImage, '--home', home, '--direct-launch'], {
+  execFileSync('python3', ['-I', installer, '--image', selectedImage, '--product', product.id, '--home', home, '--direct-launch'], {
     env: { ...env, XDG_DATA_HOME: path.join(home, 'inherited-instrumentation-data') }, encoding: 'utf8', timeout: 15000
   });
-  assert(!fs.existsSync(path.join(home, 'inherited-instrumentation-data/applications/hit-welink-native.desktop')));
+  assert(!fs.existsSync(path.join(home, 'inherited-instrumentation-data/applications', desktopId)));
   for (const scheme of ['hwwelink', 'hwwemeeting', 'cloudlink']) {
     const query = execFileSync('gio', ['mime', 'x-scheme-handler/' + scheme], { env: { ...env, LC_ALL: 'C' }, encoding: 'utf8' });
     const defaults = query.split('\n').filter(line => line.startsWith('Default application for ')).map(line => line.slice(line.indexOf(': ') + 2));
-    assert.deepEqual(defaults, ['hit-welink-native.desktop'], query);
+    assert.deepEqual(defaults, [desktopId], query);
   }
-  const desktop = path.join(home, '.local/share/applications/hit-welink-native.desktop');
+  const desktop = path.join(home, '.local/share/applications', desktopId);
   const text = fs.readFileSync(desktop, 'utf8');
   assert.match(text, /^Exec=\/bin\/bash -- .* %u$/m);
   assert.match(text, /^MimeType=x-scheme-handler\/hwwelink;x-scheme-handler\/hwwemeeting;x-scheme-handler\/cloudlink;$/m);
-  return { env, desktop, launcher: path.join(home, '.local/bin/hit-welink-native'), profile: env.WELINK_NATIVE_PROFILE_DIR };
+  return { env, desktop, launcher: path.join(home, '.local/bin', product.stateName), profile: env.WELINK_NATIVE_PROFILE_DIR };
 }
 
 function fileTree(directory, wanted) {
@@ -274,6 +282,19 @@ async function opacityProof() {
     }, 'real pedestal window');
     const render = expression => inspector.evaluate(E + '.BrowserWindow.fromId(' + main.id + ').webContents.executeJavaScript(' + JSON.stringify(expression) + ')');
     await until(async () => render("!!(window.Pedestal && Pedestal.remote && window.appService)"), 'real renderer platform surface');
+    const inspectSource = require(path.join(image, 'resources/app/native/update_readiness.js')).inspectPedestal.toString();
+    let previousSurface = '', stableSurface = 0;
+    const observedSurface = await until(async () => {
+      const value = await render('(' + inspectSource + ')()');
+      const valid = value.mounted && value.exitProvider && value.httpExports.length === 4;
+      const signature = JSON.stringify(value);
+      stableSurface = valid && signature === previousSurface ? stableSurface + 1 : valid ? 1 : 0;
+      previousSurface = signature;
+      return stableSurface >= 3 ? value : null;
+    }, 'stable original login or consent controls');
+    results.startup.push({ ...observedSurface, product: product.id, scope: 'new isolated profile; no sign-in or consent action' });
+    const screenshot = await inspector.evaluate(E + '.BrowserWindow.fromId(' + main.id + ').webContents.capturePage().then(image=>image.toPNG().toString("base64"))');
+    fs.writeFileSync(path.join(output, 'startup.png'), Buffer.from(screenshot, 'base64'));
     const startup = await render('Pedestal.remote.getGlobal("sharedObject")');
     assert(Array.isArray(startup && startup.prop1), 'The real getGlobal bridge must return startup argv');
     assert.equal(startup.prop1[startup.prop1.length - 1], 'hwwelink://welinksoftclient/desktop-invalid?desktopProbe=opacity');

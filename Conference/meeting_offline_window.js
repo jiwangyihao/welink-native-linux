@@ -10,7 +10,7 @@ const fail = (code, message) => Object.assign(new Error(message), { code });
 // One private partition and one unprivileged, locally packaged document per
 // offline conference. Neither the USG login nor the CMS wssToken crosses here.
 class OfflineMeetingWindow {
-  constructor({ electron, parentWindow, requestPermission, onLeave, onEvent, onFailure, voice, onModeration, onRenderSurfaces }) {
+  constructor({ electron, parentWindow, requestPermission, onLeave, onEvent, onFailure, voice, onModeration, onRenderSurfaces, disconnectAudio = false }) {
     this.electron = electron;
     this.parentWindow = parentWindow;
     this.requestPermission = requestPermission;
@@ -20,6 +20,7 @@ class OfflineMeetingWindow {
     this.voice = voice;
     this.onModeration = onModeration;
     this.onRenderSurfaces = onRenderSurfaces;
+    this.disconnectAudio = disconnectAudio;
     this.moderationPrompt = null;
     this.pending = new Map();
     this.allowed = new Set();
@@ -163,7 +164,7 @@ class OfflineMeetingWindow {
     if (!ctx.isCurrent() || ctx.signal?.aborted) return Promise.reject(fail('OFFLINE_RETIRED','Media admission is no longer current'));
     const {confID,participantID,displayName,isMicOn,isCameraOn,serviceTp,offlineJoinTemplate}=ctx;
     return this.request('join',{grant,context:{confID,participantID,displayName,isMicOn,isCameraOn,serviceTp,offlineJoinTemplate,
-      identity:{orgID:ctx.identity?.orgID}}});
+      disconnectAudio: this.disconnectAudio, identity:{orgID:ctx.identity?.orgID}}});
   }
   async leave() {
     await this.renderSurfaceOwner?.stop('RENDER_ROOM_LEAVING');

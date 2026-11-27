@@ -126,19 +126,20 @@ async function rendererProof(input) {
     }
   };
   window.__dirname = path.join(input.app, 'plugin/conference/dist');
-  // Isolate the shipped module 31 rather than booting the account/UI application.
-  // Only its unused app/service imports are omitted. The actual DLL loader,
-  // callback list, response correlation and every exercised SDK method are intact.
+  // Isolate the shipped SDK module without booting account/UI application services.
+  // Only its unused app/service imports are omitted. The real DLL loader,
+  // callbacks, correlation and exercised SDK methods remain intact.
   const source = fs.readFileSync(path.join(window.__dirname, 'js/hwmService.js'), 'utf8');
-  const entry = 'n(n.s=647)';
+  const ordinary = JSON.parse(fs.readFileSync(path.join(input.app, 'package.json'), 'utf8')).productName === 'WeLink';
+  const entry = ordinary ? 'n(n.s=676)' : 'n(n.s=647)';
   assert.equal(source.split(entry).length, 2, 'Expected the shipped webpack entry boundary');
   const coreLogger = { getLogger: () => () => console };
   new Function('window', 'Pedestal', 'coreLogger', 'process',
     source.replace(entry, 'window.__lifetimeWebpack=n'))(window, Pedestal, coreLogger, process);
   const webpack = window.__lifetimeWebpack;
   delete window.__lifetimeWebpack;
-  const sdkSource = webpack.m[31].toString();
-  const appImports = 'var S=n(70),w=n(49);';
+  const sdkSource = webpack.m[ordinary ? 29 : 31].toString();
+  const appImports = ordinary ? 'var S=n(68),Y=n(52);' : 'var S=n(70),w=n(49);';
   assert.equal(sdkSource.split(appImports).length, 2, 'Expected the unused application imports');
   const util = fs.readFileSync(path.join(window.__dirname, 'libs/util.js'), 'utf8');
   const snoStart = util.indexOf('const Sno = (function () {');

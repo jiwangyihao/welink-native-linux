@@ -1,0 +1,349 @@
+{
+  "formatVersion": 1,
+  "vendor": {
+    "product": "WeLink",
+    "version": "7.59.1.612",
+    "packageVersion": "7.59.1",
+    "archive": "WeLink_7.59.1.612_setup.exe",
+    "url": "https://static.hc-cdn.com/installpkg/WeLink_setup.exe",
+    "sha256": "8c702e5dd83fbb1e8c2ee6564be41212abc4dd3f2600fccba993b5a3856cf217",
+    "size": 317204456,
+    "format": "pe-7z-asar",
+    "resource": {
+      "path": ".rsrc/ZIPRES/106",
+      "sha256": "7e4603e724a76feb5fa9d7f0e0919b40f6fd3bd9d8cfb3cfd10a7252c65139bc",
+      "size": 81667366
+    },
+    "app": {
+      "path": "resources/app.asar",
+      "sha256": "0e072a80418ebb680ed1150e9b4ac86b79fdd14ffa799f263f394caeefb84950",
+      "size": 201213635
+    },
+    "offlineRoutes": {
+      "resource": {
+        "path": ".rsrc/ZIPRES/107",
+        "sha256": "8d6be52b87ee3d6d63206fa32f856081a80e327c9e418758ba5069be093a1c9e",
+        "size": 86244289
+      },
+      "config": {
+        "path": "resources/bin/conference/HwmSdk/offlineJoinIp.json",
+        "sha256": "9590c5fe6490bee64f21092ef0f8cd81f385ddc4a9c04c57cb2c975159fa4882",
+        "size": 262
+      }
+    },
+    "moduleConfig": {
+      "resource": {
+        "path": ".rsrc/ZIPRES/108",
+        "sha256": "c291cfa9e6c79da586b3432a60ddd0274c803a4e1a04218acb7173455478a78f",
+        "size": 80225807
+      },
+      "library": {
+        "path": "wk_security.dll",
+        "sha256": "964316c0ba1726aadac7dfa6f6c95d089dc39110266afc65c7fc592d98a7a2fe",
+        "size": 693704
+      },
+      "data": {
+        "segments": [
+          {
+            "offset": 393632,
+            "size": 3000
+          },
+          {
+            "offset": 396640,
+            "size": 3000
+          },
+          {
+            "offset": 399648,
+            "size": 3000
+          },
+          {
+            "offset": 402656,
+            "size": 3000
+          },
+          {
+            "offset": 405664,
+            "size": 3000
+          },
+          {
+            "offset": 408672,
+            "size": 3000
+          },
+          {
+            "offset": 411680,
+            "size": 3000
+          },
+          {
+            "offset": 414688,
+            "size": 3000
+          },
+          {
+            "offset": 417696,
+            "size": 3000
+          },
+          {
+            "offset": 420704,
+            "size": 3000
+          },
+          {
+            "offset": 423712,
+            "size": 3000
+          },
+          {
+            "offset": 426720,
+            "size": 3000
+          },
+          {
+            "offset": 429728,
+            "size": 3000
+          },
+          {
+            "offset": 432736,
+            "size": 3000
+          },
+          {
+            "offset": 435744,
+            "size": 3000
+          },
+          {
+            "offset": 438752,
+            "size": 3000
+          },
+          {
+            "offset": 441760,
+            "size": 3000
+          },
+          {
+            "offset": 444768,
+            "size": 3000
+          },
+          {
+            "offset": 447776,
+            "size": 3000
+          },
+          {
+            "offset": 450784,
+            "size": 3000
+          },
+          {
+            "offset": 453792,
+            "size": 3000
+          },
+          {
+            "offset": 456800,
+            "size": 3000
+          },
+          {
+            "offset": 459808,
+            "size": 3000
+          },
+          {
+            "offset": 462816,
+            "size": 3000
+          },
+          {
+            "offset": 465824,
+            "size": 3000
+          },
+          {
+            "offset": 468832,
+            "size": 3000
+          },
+          {
+            "offset": 471840,
+            "size": 3000
+          },
+          {
+            "offset": 474848,
+            "size": 3000
+          },
+          {
+            "offset": 477856,
+            "size": 3000
+          },
+          {
+            "offset": 480864,
+            "size": 3000
+          },
+          {
+            "offset": 483872,
+            "size": 3000
+          },
+          {
+            "offset": 486880,
+            "size": 3000
+          },
+          {
+            "offset": 489888,
+            "size": 3000
+          },
+          {
+            "offset": 492896,
+            "size": 3000
+          },
+          {
+            "offset": 495904,
+            "size": 3000
+          },
+          {
+            "offset": 498912,
+            "size": 3000
+          },
+          {
+            "offset": 501920,
+            "size": 3000
+          },
+          {
+            "offset": 504928,
+            "size": 3000
+          },
+          {
+            "offset": 507936,
+            "size": 3000
+          },
+          {
+            "offset": 510944,
+            "size": 3000
+          },
+          {
+            "offset": 513952,
+            "size": 3000
+          },
+          {
+            "offset": 516960,
+            "size": 3000
+          },
+          {
+            "offset": 519968,
+            "size": 3000
+          },
+          {
+            "offset": 522976,
+            "size": 3000
+          },
+          {
+            "offset": 525984,
+            "size": 3000
+          },
+          {
+            "offset": 528992,
+            "size": 3000
+          },
+          {
+            "offset": 532000,
+            "size": 3000
+          },
+          {
+            "offset": 535008,
+            "size": 3000
+          },
+          {
+            "offset": 538016,
+            "size": 3000
+          },
+          {
+            "offset": 541024,
+            "size": 3000
+          },
+          {
+            "offset": 544032,
+            "size": 3000
+          },
+          {
+            "offset": 547040,
+            "size": 3000
+          },
+          {
+            "offset": 550048,
+            "size": 3000
+          },
+          {
+            "offset": 553056,
+            "size": 3000
+          },
+          {
+            "offset": 556064,
+            "size": 3000
+          },
+          {
+            "offset": 559072,
+            "size": 3000
+          },
+          {
+            "offset": 562080,
+            "size": 3000
+          },
+          {
+            "offset": 565088,
+            "size": 3006
+          },
+          {
+            "offset": 568096,
+            "size": 3000
+          },
+          {
+            "offset": 571104,
+            "size": 3000
+          },
+          {
+            "offset": 574112,
+            "size": 3000
+          },
+          {
+            "offset": 577120,
+            "size": 3000
+          },
+          {
+            "offset": 580128,
+            "size": 1076
+          }
+        ],
+        "size": 187082,
+        "sha256": "ab8ec9e4dd2930ffd84b9f85485b6b8c7b8833d8f1d33e87ca9a4d7658dd35d4"
+      }
+    },
+    "provenance": {
+      "selection": "Ordinary official Windows installer; PE ProductName WeLink and installer/client FileVersion 7.59.1.612, package version 7.59.1. The publisher's stable download URL can later serve a different version; never relax the hash or substitute HIT.",
+      "frontend": "The PE ZIPRES/106 resource is a 7z archive containing resources/app.asar. Other installer resources and Windows native binaries are not the frontend. The package pins Electron 22.3.26 and bytenode 1.5.3; the original executable is ia32.",
+      "offlineRoutes": "PE ZIPRES/107 supplies resources/bin/conference/HwmSdk/offlineJoinIp.json. Only this hash-locked configuration is staged at plugin/conference/HwmSdk/offlineJoinIp.json for the native consumer; no Windows SDK binary is copied.",
+      "moduleConfig": "Exact original configuration strings from root wk_security.dll in PE ZIPRES/108; reconstructed ranges match the original security addon jsonList byte-for-byte. The original API was observed using unins000.exe as a versioned identity carrier; that executable was read, not run. Only configuration data is materialized as pedestal/config.json; Windows binaries remain private acquisition inputs.",
+      "rights": "Proprietary Huawei WeLink client. Obtain and use only with applicable authorization and terms; download availability is not redistribution permission. If the download changes, supply this exact authorized installer locally."
+    }
+  },
+  "hrtc": {
+    "version": "1.10.96",
+    "archive": "hrtc-12.eb3d2838.js",
+    "url": "https://meeting.huaweicloud.com/webrtc/static/js/12.eb3d2838.chunk.js",
+    "sha256": "ac223517d8cd516c2113181a5035093c9f30680380a61c518d08e79fd6c535f4",
+    "size": 597966,
+    "provenance": {
+      "publisherPage": "https://meeting.huaweicloud.com/webrtc/",
+      "assetManifest": "https://meeting.huaweicloud.com/webrtc/asset-manifest.json",
+      "manifestKey": "static/js/12.eb3d2838.chunk.js",
+      "rights": "Unmodified Huawei provider bundle, local build input only. Preserve embedded notices; backend admission and applicable provider terms remain required."
+    }
+  },
+  "background": {
+    "name": "@mediapipe/selfie_segmentation",
+    "version": "0.1.1675465747",
+    "archive": "selfie_segmentation-0.1.1675465747.tgz",
+    "url": "https://registry.npmjs.org/@mediapipe/selfie_segmentation/-/selfie_segmentation-0.1.1675465747.tgz",
+    "sha256": "7767b33eaa68990ee06c28bbb89f39a13a47ebb07ff0f1fd4947d9e817bb9bf9",
+    "integrity": "sha512-IxYxNhwE5VwOm52L1yoFWYLP7q9Pd+NJjzOC5tlepfvEGaY3o9hslhUrx9BgseqdfZtKSDtd/4NfCSMjNzQalA==",
+    "size": 4049373,
+    "root": "package",
+    "manifest": "custom-background.integrity.json",
+    "manifestSha256": "96ee5943a35ab3888fcf75ac84ab239ada21d9e6705cf4134122aa3dba1f691e",
+    "license": {
+      "spdx": "Apache-2.0",
+      "archive": "mediapipe-v0.10.0-LICENSE",
+      "url": "https://raw.githubusercontent.com/google-ai-edge/mediapipe/v0.10.0/LICENSE",
+      "sha256": "8707eef0533987efc5b155d64761eeb6e20793f50b9bd1a68dad1cf4719d0ed8",
+      "size": 12331
+    },
+    "provenance": {
+      "metadata": "https://registry.npmjs.org/@mediapipe/selfie_segmentation/0.1.1675465747",
+      "publisherPage": "https://google.github.io/mediapipe/solutions/selfie_segmentation",
+      "rights": "Package declares Apache-2.0. The upstream license is acquired separately because this npm archive does not include it; no model substitutions or runtime model downloads."
+    }
+  }
+}

@@ -3,6 +3,8 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { parseMetadata } = require('./native_product');
+const { assertProfileProduct, productEnvironment } = require('./update_profile_gate');
 
 function failure(code, message) {
   const error = new Error(message);
@@ -22,17 +24,17 @@ function execArgument(value) {
 }
 
 function createAutostart({ app, appRoot, profileRoot, execPath }) {
-  const apmPackage = process.env.WELINK_NATIVE_APM_PACKAGE || null;
-  if (apmPackage && (apmPackage !== 'cn.edu.hit.welink.native.apm' ||
-      process.env.IS_ACE_ENV !== '1' || process.env.APM_PKG_NAME !== apmPackage))
-    throw failure('EINVAL', 'The APM autostart context is not an active Amber PM application.');
+  const identity = parseMetadata(JSON.parse(fs.readFileSync(path.join(appRoot, 'native/build.json'), 'utf8')),
+    JSON.parse(fs.readFileSync(path.join(appRoot, 'package.json'), 'utf8')));
+  const product = identity.product, apmPackage = productEnvironment(product);
+  assertProfileProduct({ profile: profileRoot, product, apmPackage });
   const configHome = process.env.XDG_CONFIG_HOME || path.join(app.getPath('home'), '.config');
   if (!path.isAbsolute(configHome)) throw failure('EINVAL', 'XDG_CONFIG_HOME must be absolute');
-  const id = (apmPackage || 'cn.edu.hit.welink.native') + '-' + crypto.createHash('sha256').update(profileRoot).digest('hex').slice(0, 16);
+  const id = (apmPackage || product.packageName) + '-' + crypto.createHash('sha256').update(profileRoot).digest('hex').slice(0, 16);
   const directory = path.join(configHome, 'autostart');
   const filename = path.join(directory, id + '.desktop');
   const marker = 'X-WeLink-Native-Owner=' + id;
-  const launcher = apmPackage ? path.join(app.getPath('home'), '.local/bin/hit-welink-native-apm') : execPath;
+  const launcher = apmPackage ? path.join(app.getPath('home'), '.local/bin/' + product.stateName + '-apm') : execPath;
   const command = apmPackage ? '/bin/bash -- ' + execArgument(launcher) :
     'env ' + execArgument('WELINK_NATIVE_PROFILE_DIR=' + profileRoot) + ' ' +
     execArgument(execPath) + ' ' + execArgument(appRoot);

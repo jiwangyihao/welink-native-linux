@@ -3,7 +3,8 @@
 
 // Parent-run regression: --app points at an assembled private application, not
 // checked-in vendor code. Executes the real HwUpgrade consumer, Linux facade,
-// renderer IPC and authenticated main provider. Only Electron I/O is a fixture.
+// renderer IPC and authenticated main provider. Electron I/O is a fixture;
+// the ordinary probe also omits unused Darwin/Windows UI imports, not methods.
 // A separate genuine Electron/live-GitHub surface check is still required.
 const assert = require('assert').strict;
 const fs = require('fs');
@@ -12,12 +13,16 @@ const path = require('path');
 const vm = require('vm');
 const { EventEmitter } = require('events');
 const { createRequire } = require('module');
-const { pathToFileURL } = require('url');
+const { pathToFileURL, fileURLToPath } = require('url');
 const acorn = require(process.env.WELINK_QA_ACORN || 'acorn');
 const index = process.argv.indexOf('--app');
 assert(index >= 0 && process.argv[index + 1], 'Supply --app ASSEMBLED_APP');
 const appRoot = fs.realpathSync(process.argv[index + 1]);
 const config = require(path.join(appRoot, 'native/update_config'));
+const { parseBuild, parseVersion } = require(path.join(appRoot, 'native/native_product'));
+const installedIdentity = parseBuild(JSON.parse(fs.readFileSync(path.join(appRoot, 'native/build.json'), 'utf8')).build);
+assert(installedIdentity, 'Supply a supported native product image');
+const product = installedIdentity.product;
 const crypto = require('crypto');
 const { publicKey: testPublicKey, privateKey: testPrivateKey } = crypto.generateKeyPairSync('ed25519');
 const manifestProtocol = require(path.join(appRoot, 'native/update_manifest'));
@@ -53,11 +58,12 @@ function response(items, extra = {}) { return { body: JSON.stringify(items), ...
 const signedManifests = new Map();
 function channel(version, extra = {}) {
   const current = JSON.parse(fs.readFileSync(path.join(appRoot, 'native/build.json'), 'utf8')).build;
-  const installedVersion = current.replace('hit-native-linux-ia32-', '');
-  const baseVersion = Number(version.slice(4)) > Number(installedVersion.slice(4)) ? installedVersion : 'r45.' + (Number(version.slice(4)) - 1);
-  const base = 'hit-native-linux-ia32-' + baseVersion;
+  const installed = parseBuild(current), target = parseVersion(version);
+  const installedVersion = installed.version;
+  const baseVersion = target.revision > installed.revision ? installedVersion : 'r' + product.versionMajor + '.' + (target.revision - 1);
+  const base = product.buildPrefix + '-' + baseVersion;
   const checker = crypto.createHash('sha256').update(fs.readFileSync(path.join(appRoot, 'native/lib/sqlite_plugin.dll.so'))).digest('hex');
-  const manifest = manifestChange({ format: 1, version, build: 'hit-native-linux-ia32-' + version, sourceCommit: 'a'.repeat(40),
+  const manifest = manifestChange({ format: 1, version, build: product.buildPrefix + '-' + version, sourceCommit: 'a'.repeat(40),
     name: 'Native ' + version, notes: extra.notes === undefined ? 'Native release notes for ' + version : extra.notes,
     installers: [{ base, baseCheckerSha256: checker, asset: 'install-' + version + '-from-' + baseVersion + '.py', size: 1, sha256: 'b'.repeat(64) }],
     integration: { asset: 'install_desktop.py', size: 1, sha256: 'c'.repeat(64) } });
@@ -71,7 +77,7 @@ function channel(version, extra = {}) {
 // Transport fixture follows the Electron 22 ClientRequest/IncomingMessage
 // event contract, including abort, errors, body streaming and redirects.
 const net = { request(options) {
-  const asset = /\/releases\/download\/(r45\.[0-9]+)\/native-update\.(json|sig)$/.exec(options.url);
+  const asset = /\/releases\/download\/(r(?:45|46)\.[0-9]+)\/native-update\.(json|sig)$/.exec(options.url);
   const signed = asset && signedManifests.get(asset[1]);
   const plan = asset ? signed && { body: asset[2] === 'json' ? signed.bytes : signed.signature } : replies.shift();
   assert(plan, 'Unexpected network request or automatic retry');
@@ -112,13 +118,16 @@ contents.isDestroyed = () => false;
 contents.session = { fixture: 'owner session with proxy policy' };
 const win = new EventEmitter();
 win.isDestroyed = () => false;
-for (const directory of ['profile', 'user', 'logs']) fs.mkdirSync(path.join(temp, directory));
+for (const directory of ['profile', 'user', 'logs']) fs.mkdirSync(path.join(temp, directory), { mode: 0o700 });
 const appPaths = { appData: path.join(temp, 'profile'), userData: path.join(temp, 'user'),
   logs: path.join(temp, 'logs'), exe: process.execPath, home: temp };
+const profileGate = require(path.join(appRoot, 'native/update_profile_gate')).acquireProfileGate({ profile: appPaths.appData, product });
+let systemIdleSeconds = 1800, systemIdleCalls = 0;
 const electron = { net, ipcMain,
   app: { getAppPath: () => appRoot, getPath: key => appPaths[key], getName: () => 'Updater regression' },
   BrowserWindow: { fromWebContents: value => value === contents ? win : null },
   globalShortcut: { unregister() {} },
+  powerMonitor: { getSystemIdleTime() { ++systemIdleCalls; return systemIdleSeconds; } },
   dialog: { async showMessageBox(owner, options) {
     assert.equal(owner, win);
     dialogs.push(options);
@@ -155,10 +164,14 @@ function loadNative(name, overrides) {
 const platform = loadNative('platform.js', { electron: { ipcRenderer } });
 const native = loadNative('update_renderer.js', { './platform': platform });
 const pageRequire = createRequire(path.join(appRoot, 'pedestal/index.html'));
-window.require = name => pageRequire.resolve(name) === path.join(appRoot, 'native/update_renderer.js') ? native : pageRequire(name);
+const rendererElectron = { ipcRenderer };
+window.require = name => {
+  if (name === 'electron') return rendererElectron;
+  return pageRequire.resolve(name) === path.join(appRoot, 'native/update_renderer.js') ? native : pageRequire(name);
+};
 window.window = window;
 window.global = window;
-window.process = { platform: 'linux', resourcesPath: path.dirname(appRoot) };
+window.process = { platform: 'linux', resourcesPath: path.dirname(appRoot), env: { NODE_ENV: process.env.NODE_ENV } };
 window.Pedestal = { appRootPath: path.join(temp, 'profile-appdata'), logRootPath: path.join(temp, 'logs'), viewID: 'pedestal' };
 window.console = { error: (...args) => errors.push(args) };
 window.coreLogger = { getLogger: () => () => ({ info() {}, error() {}, debug() {} }) };
@@ -168,9 +181,155 @@ window.coreCommon = {
 };
 const consumerContext = vm.createContext(window);
 vm.runInContext('Object.type = { isFunction: value => typeof value === "function" };', consumerContext);
-vm.runInContext(fs.readFileSync(path.join(appRoot, 'pedestal/js/HwUpgrade.js'), 'utf8'), consumerContext, { timeout: 10000 });
-assert.equal(typeof window.coreUpgrade.checkUpgrade, 'function', 'The real vendor consumer must initialize');
-vm.runInContext(fs.readFileSync(path.join(appRoot, 'libraries/js/httpWithRsSdk.js'), 'utf8'), consumerContext, { timeout: 10000 });
+async function loadOrdinaryUpgrade() {
+  const directory = path.join(appRoot, 'pedestal/js');
+  const pageDirectory = path.dirname(directory);
+  const pageUrl = pathToFileURL(path.join(pageDirectory, 'index.html')).href;
+  const filename = path.join(directory, 'WelinkPedestalRemoteEntry.js');
+  const source = fs.readFileSync(filename, 'utf8');
+  const tree = acorn.parse(source, { ecmaVersion: 'latest' });
+  const exposures = [];
+  visit(tree, node => {
+    if (node.type === 'Property' && node.key.value === './HwUpgrade') exposures.push(node.value);
+  });
+  assert.equal(exposures.length, 1, 'The ordinary container must expose one real upgrade entry');
+  const chunks = [];
+  let requestName;
+  visit(exposures[0], node => {
+    if (node.type !== 'CallExpression' || node.arguments.length !== 1 || node.arguments[0].type !== 'Literal') return;
+    if (node.callee.type === 'MemberExpression' &&
+        (node.callee.property.value === 'e' || node.callee.property.name === 'e')) {
+      requestName = node.callee.object.name;
+      chunks.push(node.arguments[0].value);
+    }
+  });
+  const entries = [], loaders = [];
+  visit(exposures[0], node => {
+    if (node.type === 'CallExpression' && node.callee.name === requestName &&
+        node.arguments.length === 1 && node.arguments[0].type === 'Literal') entries.push(node.arguments[0].value);
+  });
+  visit(tree, node => {
+    if (['FunctionExpression', 'ArrowFunctionExpression'].includes(node.type) &&
+        node.body.type === 'BlockStatement' && node.params.some(parameter => parameter.name === requestName) &&
+        node.start <= exposures[0].start && node.end >= exposures[0].end) loaders.push(node);
+  });
+  assert.equal(entries.length, 1);
+  assert.equal(loaders.length, 1);
+  assert(chunks.length > 0);
+  let position = loaders[0].body.start + 1;
+  for (const statement of loaders[0].body.body) {
+    if (!statement.directive) break;
+    position = statement.end;
+  }
+  const instrumented = source.slice(0, position) + ';window.__nativeUpdaterRequire=' + requestName + ';' + source.slice(position);
+  window.self = window;
+  const initial = Array.from(fs.readFileSync(path.join(pageDirectory, 'index.html'), 'utf8').matchAll(/<script\b[^>]*\bsrc="([^"]+)"/g), match => match[1]);
+  const vendors = initial.filter(value => path.posix.basename(value) === 'vendor.js');
+  assert.equal(vendors.length, 1, 'Use the real initial vendor script from the page');
+  vm.runInContext(fs.readFileSync(path.resolve(pageDirectory, vendors[0]), 'utf8'), consumerContext, { timeout: 10000 });
+  // Local script reads are fixture I/O; the original runtime must still resolve
+  // virtual remote chunks and initialize the actual consumer.
+  const document = Object.getOwnPropertyDescriptor(window, 'document');
+  const elements = [];
+  let scriptError;
+  function localScript(value) {
+    const url = new URL(value, pageUrl);
+    const target = url.protocol === 'file:' ? fileURLToPath(url) :
+      url.protocol === 'welink-resource:' ? path.resolve(appRoot, url.hostname, decodeURIComponent(url.pathname).replace(/^\/+/, '')) : null;
+    assert(target, 'Only local packaged script protocols may load');
+    const relative = path.relative(appRoot, target);
+    assert(relative && !relative.startsWith('..') && !path.isAbsolute(relative), 'A loaded script cannot escape the image');
+    return target;
+  }
+  const head = {
+    appendChild(element) {
+      elements.push(element); element.parentNode = head;
+      queueMicrotask(() => {
+        try {
+          const target = localScript(element.src || element.href);
+          const text = fs.readFileSync(target, 'utf8');
+          if (element.tagName === 'SCRIPT') vm.runInContext(text, consumerContext, { filename: target, timeout: 10000 });
+          if (element.onload) element.onload({ type: 'load', target: element });
+        } catch (error) {
+          scriptError = error;
+          if (element.onerror) element.onerror({ type: 'error', target: element });
+          else throw error;
+        }
+      });
+      return element;
+    },
+    removeChild(element) {
+      const index = elements.indexOf(element);
+      assert(index >= 0, 'Only a staged loader element may be removed');
+      elements.splice(index, 1); element.parentNode = null;
+      return element;
+    }
+  };
+  window.document = { baseURI: pageUrl, head,
+    currentScript: { tagName: 'SCRIPT', src: pathToFileURL(filename).href },
+    getElementsByTagName(tag) { return tag === 'head' ? [head] : elements.filter(item => item.tagName.toLowerCase() === tag); },
+    createElement(tag) {
+      assert(['script', 'link'].includes(tag), 'This fixture supplies script I/O, not a fake UI');
+      const attributes = new Map();
+      return { tagName: tag.toUpperCase(), parentNode: null,
+        setAttribute(name, value) { attributes.set(name, value); if (name === 'src' || name === 'href') this[name] = value; },
+        getAttribute(name) { return attributes.get(name) ?? this[name] ?? null; }
+      };
+    }
+  };
+  window.setTimeout = setTimeout;
+  window.clearTimeout = clearTimeout;
+  let request;
+  try {
+    vm.runInContext(instrumented, consumerContext, { filename, timeout: 10000 });
+    request = window.__nativeUpdaterRequire;
+    delete window.__nativeUpdaterRequire;
+    assert.equal(typeof request, 'function');
+    for (const id of new Set(chunks)) {
+      const url = new URL(request.p + request.u(id), pageUrl);
+      assert.equal(url.protocol, 'file:', 'Only packaged local chunks may load');
+      const chunk = fileURLToPath(url), relative = path.relative(pageDirectory, chunk);
+      assert(relative && !relative.startsWith('..') && !path.isAbsolute(relative), 'A chunk cannot escape the packaged page');
+      if (fs.existsSync(chunk))
+        vm.runInContext(fs.readFileSync(chunk, 'utf8'), consumerContext, { filename: chunk, timeout: 10000 });
+    }
+    await Promise.all([...new Set(chunks)].map(id => request.e(id)));
+    if (scriptError) throw scriptError;
+  } finally {
+    if (document) Object.defineProperty(window, 'document', document);
+    else delete window.document;
+  }
+  const factoryText = request.m[entries[0]].toString();
+  const parsedFactory = acorn.parse('(' + factoryText + ')', { ecmaVersion: 'latest' }).body[0].expression;
+  const factoryRequire = parsedFactory.params[2].name, omitted = [];
+  const isImport = (node, id) => node && node.type === 'CallExpression' && node.callee.name === factoryRequire &&
+    node.arguments.length === 1 && node.arguments[0].value === id;
+  for (const statement of parsedFactory.body.body) {
+    if (statement.type === 'VariableDeclaration') {
+      const index = statement.declarations.findIndex(item => isImport(item.init, 87876));
+      if (index >= 0) {
+        assert(index > 0, 'The unused Darwin model import remains in its original declaration');
+        omitted.push([statement.declarations[index - 1].end - 1, statement.declarations[index].end - 1]);
+      }
+    } else if (statement.type === 'ExpressionStatement') {
+      let unusedWindowsUi = false;
+      visit(statement, node => { if (isImport(node, 83094)) unusedWindowsUi = true; });
+      if (unusedWindowsUi) omitted.push([statement.start - 1, statement.end - 1]);
+    }
+  }
+  assert.equal(omitted.length, 2, 'Only the original unused platform UI imports may be omitted');
+  let isolatedFactory = factoryText;
+  for (const [start, end] of omitted.sort((left, right) => right[0] - left[0]))
+    isolatedFactory = isolatedFactory.slice(0, start) + isolatedFactory.slice(end);
+  request.m[entries[0]] = vm.runInContext('(' + isolatedFactory + ')', consumerContext, { timeout: 10000 });
+  request(entries[0]);
+}
+const consumerReady = (async () => {
+  if (product.id === 'welink') await loadOrdinaryUpgrade();
+  else vm.runInContext(fs.readFileSync(path.join(appRoot, 'pedestal/js/HwUpgrade.js'), 'utf8'), consumerContext, { timeout: 10000 });
+  assert.equal(typeof window.coreUpgrade.checkUpgrade, 'function', 'The real vendor consumer must initialize');
+  vm.runInContext(fs.readFileSync(path.join(appRoot, 'libraries/js/httpWithRsSdk.js'), 'utf8'), consumerContext, { timeout: 10000 });
+})();
 
 const sources = new Map();
 function visit(node, callback) {
@@ -206,13 +365,35 @@ async function manual(plan, expected, expectedRequests = expected === 'available
 }
 
 async function run() {
-  const installed = JSON.parse(fs.readFileSync(path.join(appRoot, 'native/build.json'), 'utf8'));
-  const match = /^hit-native-linux-ia32-(r45\.([0-9]+))$/.exec(installed.build);
-  assert(match, 'Supply a real native r45 image');
-  const currentVersion = match[1], revision = Number(match[2]);
-  const nextVersion = 'r45.' + (revision + 1);
+  await consumerReady;
+  let nativeActions = native.actions;
+  if (product.id === 'welink') {
+    // Execute the actual assembled module factory, not the adapter selected by
+    // this test. Wiring module 66631 to HIT actions must fail these assertions.
+    const property = expression('pedestal/js/3094.chunk.js', node => node.type === 'Property' &&
+      String(node.key.value) === '66631' && ['FunctionExpression', 'ArrowFunctionExpression'].includes(node.value.type));
+    const installedModule = { exports: {} };
+    evaluate(property.slice(property.indexOf(':') + 1))(installedModule, installedModule.exports, () => {
+      throw new Error('The ordinary Linux updater must not initialize vendor Windows module dependencies');
+    });
+    nativeActions = installedModule.exports;
+    assert.equal(nativeActions.AUTO_UPGRADE_IDLE_SECONDS, 1800, 'The assembled ordinary module must expose its actual idle threshold');
+    assert.equal(typeof nativeActions.checkIsIDLE, 'function');
+    window.coreTup = { utilSDK: platform.sdkMethods };
+    const callsBefore = systemIdleCalls;
+    systemIdleSeconds = 1800;
+    assert.equal(await nativeActions.checkIsIDLE({ thresholdSeconds: 1800, entry: 'native-updater-regression' }), false);
+    systemIdleSeconds = 1801;
+    assert.equal(await nativeActions.checkIsIDLE({ thresholdSeconds: 1800, entry: 'native-updater-regression' }), true);
+    assert.equal(systemIdleCalls - callsBefore, 2, 'Both probes must reach the real idle IPC provider');
+    ++groups;
+  }
+  assert(nativeActions && typeof nativeActions.checkUpgrade === 'function', 'The installed product action contract must exist');
+  const currentVersion = installedIdentity.version, revision = installedIdentity.revision;
+  const versionPrefix = 'r' + product.versionMajor + '.';
+  const nextVersion = versionPrefix + (revision + 1);
   const boundary = 10 ** String(revision).length;
-  const numericNewer = 'r45.' + boundary;
+  const numericNewer = versionPrefix + boundary;
   choices.push(1);
   const available = await manual(channel(numericNewer), 'available');
   assert.equal(available.latest.version, numericNewer, 'Native versions must compare numerically across digit boundaries');
@@ -233,10 +414,14 @@ async function run() {
   }
   ++groups;
 
-  const current = await manual(channel(currentVersion), 'current');
-  assert.equal(current.signed, true, 'Current status still requires publisher verification');
-  const older = await manual(channel('r45.' + (revision - 1)), 'current');
-  assert.equal(older.latest.version, 'r45.' + (revision - 1));
+  if (revision > 0) {
+    const current = await manual(channel(currentVersion), 'current');
+    assert.equal(current.signed, true, 'Current status still requires publisher verification');
+  }
+  if (revision > 1) {
+    const older = await manual(channel(versionPrefix + (revision - 1)), 'error', 3);
+    assert.equal(older.error.code, 'EPROTO', 'A stale signed channel cannot be treated as current');
+  }
   assert.equal(nativeInstalls, 0, 'An old signed release cannot cause a downgrade');
   ++groups;
 
@@ -245,8 +430,8 @@ async function run() {
     [response({ version: 4510 }), 'EPROTO'],
     [{ error: 'net::ERR_CERT_AUTHORITY_INVALID' }, 'ENETWORK'],
     [{ body: '{broken' }, 'EPROTO'],
-    [response({ version: 'r46.1' }), 'EPROTO'],
-    [response({ version: 'r45.10-beta' }), 'EPROTO'],
+    [response({ version: product.id === 'hit' ? 'r46.1' : 'r45.1' }), 'EPROTO'],
+    [response({ version: versionPrefix + '10-beta' }), 'EPROTO'],
     [response({}, { status: 429 }), 'EHTTP'],
     [response({}, { status: 403 }), 'EHTTP'],
     [response({}, { status: 404 }), 'EHTTP'],
@@ -273,8 +458,14 @@ async function run() {
   ++groups;
 
   const beforeSilent = { dialogs: dialogs.length, opened: opened.length };
+  const beforeLoginCheck = product.id === 'welink' ? async () => {
+    const result = await window.coreUpgrade.checkUpgradeUnion({ entry: 'startup' });
+    assert(Array.isArray(result) && result.length === 2, 'The real union consumer must retain its result contract');
+    assert.equal(result[1], undefined, 'The upstream Windows-only plugin updater stays inactive on Linux');
+    return result[0];
+  } : () => window.coreUpgrade.checkUpdateBeforeLogin();
   for (const check of [() => window.coreUpgrade.checkUpgrade({ entry: 'startup' }),
-    () => window.coreUpgrade.checkUpdateBeforeLogin(), () => native.actions.showPcUpdateModel(),
+    beforeLoginCheck, () => nativeActions.showPcUpdateModel(),
     () => native.transport.upgradeByHttp()]) {
     replies.push(channel(nextVersion));
     assert.equal((await check()).status, 'available');
@@ -289,40 +480,55 @@ async function run() {
   assert.equal(dialogs.length, beforeConcurrent.dialogs + 1);
   ++groups;
 
-  for (const fn of [native.actions.clickConfirmUpdate]) {
+  for (const fn of [nativeActions.clickConfirmUpdate]) {
     replies.push(channel(nextVersion));
     assert.equal((await fn()).status, 'available');
   }
-  for (const fn of [native.actions.startDownload, native.actions.startInstallNewVer,
-    native.actions.cancelDownload, native.actions.dealDownloadFailed, native.actions.dealInstallFailed,
+  for (const fn of [nativeActions.startDownload, nativeActions.startInstallNewVer,
+    nativeActions.cancelDownload, nativeActions.dealDownloadFailed, nativeActions.dealInstallFailed,
     native.transport.downloadFromHttp]) await assert.rejects(fn(), { code: 'ENOTSUP' });
   assert.throws(() => native.transport.getDownloadSuccessVersionCode(), { code: 'ENOTSUP' });
   ++groups;
 
-  const guarded = [
-    ['pedestal/js/HwUpgrade.js', '_0x26f8fd'], ['pedestal/js/HwUpgrade.js', '_0x4f1a98'],
-    ['pedestal/js/HwMiddleGround.js', '_0x3fb68d'], ['pedestal/js/HwLazyLoad.js', '_0x281f9f']
+  const updaterFiles = product.id === 'welink' ? [
+    ['pedestal/js/3094.chunk.js', { unsupported: 2, unsupportedAsync: 2 }],
+    ['pedestal/js/3807.chunk.js', { unsupported: 0, unsupportedAsync: 2 }],
+    ['pedestal/js/7503.chunk.js', { unsupported: 0, unsupportedAsync: 2 }]
+  ] : [
+    ['pedestal/js/HwUpgrade.js', { unsupported: 2, unsupportedAsync: 2 }],
+    ['pedestal/js/HwMiddleGround.js', { unsupported: 0, unsupportedAsync: 2 }],
+    ['pedestal/js/HwLazyLoad.js', { unsupported: 0, unsupportedAsync: 2 }]
   ];
-  for (const [file, parameter] of guarded) {
-    const text = expression(file, node => node.type === 'FunctionExpression' && node.params.length === 1 && node.params[0].name === parameter);
-    await assert.rejects(evaluate(text)({ versionDownloadUrl: 'https://example.invalid/WindowsPackage.exe', filePath: '/tmp/WindowsPackage.exe' }), { code: 'ENOTSUP' });
-  }
-  for (const prefix of ['function(){var _0x32f4f7', 'function(){var _0x5c9275']) {
-    const marker = prefix.slice('function(){'.length);
-    const text = expression('pedestal/js/HwUpgrade.js', (node, text) => node.type === 'FunctionExpression' && text.startsWith('function(){') && text.includes(marker) && text.length < 4000);
-    assert.throws(() => evaluate(text)(), { code: 'ENOTSUP' });
-  }
-  for (const [file, marker] of [['pedestal/js/HwMiddleGround.js', 'var _0x20b03e=_0x549e77;return _0x5832c0'], ['pedestal/js/HwLazyLoad.js', "return _0x2dfbd6['apply']"]]) {
-    const text = expression(file, (node, text) => node.type === 'FunctionExpression' && node.params.length === 0 && text.includes(marker) && text.length < 1000);
-    await assert.rejects(evaluate(text)(), { code: 'ENOTSUP' });
+  for (const [file, expected] of updaterFiles) {
+    const source = fs.readFileSync(path.join(appRoot, file), 'utf8');
+    const tree = acorn.parse(source, { ecmaVersion: 'latest' }), guards = [];
+    visit(tree, node => {
+      if (!['FunctionExpression', 'ArrowFunctionExpression', 'FunctionDeclaration'].includes(node.type) || node.body.type !== 'BlockStatement') return;
+      const first = node.body.body.find(statement => !statement.directive);
+      if (!first || first.type !== 'IfStatement' || first.consequent.type !== 'ReturnStatement') return;
+      const call = first.consequent.argument;
+      if (!call || call.type !== 'CallExpression' || call.callee.type !== 'MemberExpression') return;
+      const method = call.callee.computed ? call.callee.property.value : call.callee.property.name;
+      if (!Object.prototype.hasOwnProperty.call(expected, method) || !source.slice(call.start, call.end).includes('native/update_renderer')) return;
+      guards.push({ method, text: source.slice(node.start, node.end) });
+    });
+    for (const [method, count] of Object.entries(expected))
+      assert.equal(guards.filter(guard => guard.method === method).length, count, file + ' real guarded ' + method + ' consumers');
+    for (const guard of guards) {
+      const invoke = () => evaluate(guard.text)({ versionDownloadUrl: 'https://example.invalid/WindowsPackage.exe', filePath: '/tmp/WindowsPackage.exe' });
+      if (guard.method === 'unsupportedAsync') await assert.rejects(invoke(), { code: 'ENOTSUP' });
+      else assert.throws(invoke, { code: 'ENOTSUP' });
+    }
   }
   for (const name of ['downloadUpgradeFile', 'cancelDownloadUpgradeFile']) {
-    const property = expression('libraries/js/httpWithRsSdk.js', node => node.type === 'Property' && node.key.name === name && node.value.type === 'ConditionalExpression');
+    const property = expression('libraries/js/httpWithRsSdk.js', node => node.type === 'Property' && (node.key.name === name || node.key.value === name) && node.value.type === 'ConditionalExpression');
     const value = property.slice(property.indexOf(':') + 1);
+    const conditional = acorn.parseExpressionAt(value, 0, { ecmaVersion: 'latest' });
+    assert.equal(conditional.alternate.type, 'Identifier', 'The original non-Linux SDK consumer must be retained');
     await assert.rejects(window.coreRsHttp[name]({ versionDownloadUrl: 'https://example.invalid/WindowsPackage.exe' }), { code: 'ENOTSUP' });
     for (const platformName of ['win32', 'darwin']) {
       const original = () => 'original-' + name;
-      assert.equal(evaluate(value, { process: { platform: platformName }, U: original, H: original })(), 'original-' + name);
+      assert.equal(evaluate(value, { process: { platform: platformName }, [conditional.alternate.name]: original })(), 'original-' + name);
     }
   }
   ++groups;
@@ -338,7 +544,7 @@ async function run() {
   ++groups;
   const beforeInstall = nativeInstalls;
   for (const change of [
-    value => ({ ...value, build: 'hit-native-linux-ia32-r45.0' }),
+    value => ({ ...value, build: product.buildPrefix + '-' + versionPrefix + '0' }),
     value => ({ ...value, installers: [...value.installers, value.installers[0]] }),
     value => ({ ...value, installers: [{ ...value.installers[0], baseCheckerSha256: '0'.repeat(64) }] }),
     value => ({ ...value, integration: { ...value.integration, asset: '../install_desktop.py' } }),
@@ -377,8 +583,8 @@ async function run() {
   ++groups;
 
   for (const request of requests) {
-    assert(request.options.url === config.channelManifest ||
-      /^https:\/\/github\.com\/jiwangyihao\/welink-native-linux\/releases\/download\/r45\.[0-9]+\/native-update\.(json|sig)$/.test(request.options.url));
+    assert(request.options.url === product.channelManifest ||
+      new RegExp('^https://github\\.com/jiwangyihao/welink-native-linux/releases/download/r' + product.versionMajor + '\\.[0-9]+/native-update\\.(json|sig)$').test(request.options.url));
     assert.equal(request.options.session, contents.session);
     assert.equal(request.options.redirect, 'manual');
     assert.equal(request.options.credentials, 'omit');
@@ -391,5 +597,6 @@ async function run() {
 }
 run().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => {
   provider.dispose();
+  fs.closeSync(profileGate.fd);
   fs.rmSync(temp, { recursive: true, force: true });
 });

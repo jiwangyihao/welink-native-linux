@@ -124,7 +124,7 @@ async function ordinaryAdmissionCases(common, entry) {
   // transport boundary are fixtures; this is not native-provider acceptance.
   const factories = new Map([
     ...[155059, 609848, 17426, 194062, 719288, 874583].map(id => [id, entry(id)]),
-    ...[307436, 858607, 877297, 940360].map(id => [id, common(id)])
+    ...[307436, 858607, 877297, 940360, 491764].map(id => [id, common(id)])
   ]);
   function deferred() {
     let resolve, reject;

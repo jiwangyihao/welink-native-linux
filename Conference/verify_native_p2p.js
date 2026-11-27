@@ -88,6 +88,17 @@ async function verify() {
   assert.equal(normalized.body.mediaTypes, 'Voice,Video,Data');
   assert.equal(normalized.body.immediatelyConfStartMode, 3);
   assert.deepEqual(normalized.body.confConfigInfo, { isAutoMute: false, isHardTerminalAutoMute: false });
+  assert.equal(Object.hasOwn(normalized, 'disconnectAudio'), false, 'HIT retains omitted audio-choice semantics');
+  for (const restriction of [0, 1, 2]) {
+    const ordinary = normalizeP2p({ ...params(), restriction, disconnectAudio: true }, context());
+    assert.equal(ordinary.body.confConfigInfo.callInRestriction, restriction);
+    assert.equal(ordinary.disconnectAudio, true);
+    assert.equal(Object.hasOwn(ordinary.body, 'disconnectAudio'), false, 'Local audio policy is not a server permission');
+  }
+  for (const restriction of [null, true, '1', -1, 3, 1.5, NaN])
+    assert.throws(() => normalizeP2p({ ...params(), restriction }, context()), { code: 'INVALID_PARAMS' });
+  for (const disconnectAudio of [null, 0, 1, 'true'])
+    assert.throws(() => normalizeP2p({ ...params(), disconnectAudio }, context()), { code: 'INVALID_PARAMS' });
   assert.deepEqual(normalized.body.attendees.map(a => [a.phone, a.role, a.isAutoInvite]),
     [['self-number', 1, 0], ['peer-number', 0, 1]]);
   assert.equal(normalized.body.ctd, undefined);
@@ -108,7 +119,7 @@ async function verify() {
   // are four distinct facts. Repeated updates do not reset connected duration.
   {
     const h = harness();
-    const start = h.calls.start(params(), context());
+    const start = h.calls.start({ ...params(), restriction: 2, disconnectAudio: true }, context());
     assert.equal(h.calls.state().phase, 'creating');
     assert.equal(h.calls.getState('other-owner').phase, 'idle');
     await assert.rejects(h.calls.start(params('request-B'), context()), { code: 'CALL_PENDING' });
@@ -119,6 +130,8 @@ async function verify() {
     assert.equal(result.callState.peerEstablished, false);
     assert.equal(h.joins.length, 1);
     assert.equal(h.joins[0].context.isVideo, false);
+    assert.equal(h.creations[0].body.confConfigInfo.callInRestriction, 2);
+    assert.equal(h.joins[0].context.disconnectAudio, true, 'A rejected second call cannot replace the admitted call audio choice');
     assert.equal(h.joins[0].created.conference.accessNumber, 'returned-access');
     assert.equal(h.joins[0].created.conference.passwordEntry[0].password, 'returned-chair-secret');
     assert.deepEqual(h.notifications.map(n => n.frame.notify), [63]);

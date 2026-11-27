@@ -103,7 +103,7 @@
     return result;
   }
 
-  window.__welinkCreateNativeUiCustomization = function ({ vendor, loadModule, getSession, emit, onViolation }) {
+  window.__welinkCreateNativeUiCustomization = function ({ vendor, loadModule, getSession, emit, onViolation, getAudioState, setAudioConnected }) {
     if (!vendor || typeof loadModule !== 'function' || typeof getSession !== 'function' || typeof emit !== 'function')
       throw error('UI_ABI_UNAVAILABLE', 'Genuine provider, module loader, session and semantic event bindings are required');
     function requireFunction(object, name) {
@@ -157,6 +157,7 @@
     let activeButtons = [], lastProfileParticipants, lastProfileAudiences, profilesDirty = true;
     const decorations = new Map();
     let directoryLease = null, directoryHit = null;
+    let audioPending = false, audioFailure = null;
     const style = document.createElement('style');
     style.id = PREFIX + 'policy';
 
@@ -279,13 +280,18 @@
       return true;
     }
     function decorate(node) {
-      if (!decorations.has(node)) decorations.set(node, { role: node.getAttribute('role'), tabIndex: node.getAttribute('tabindex') });
+      if (!decorations.has(node)) decorations.set(node, { role: node.getAttribute('role'), tabIndex: node.getAttribute('tabindex'),
+        ariaDisabled: node.getAttribute('aria-disabled'), title: node.getAttribute('title') });
       if (node.getAttribute('role') !== 'button') node.setAttribute('role', 'button');
       if (node.getAttribute('tabindex') !== '0') node.setAttribute('tabindex', '0');
     }
     function restore(node, saved) {
       if (node.getAttribute('role') === 'button') saved.role === null ? node.removeAttribute('role') : node.setAttribute('role', saved.role);
       if (node.getAttribute('tabindex') === '0') saved.tabIndex === null ? node.removeAttribute('tabindex') : node.setAttribute('tabindex', saved.tabIndex);
+      if (node.id === 'control-bar-extend-btn-' + PREFIX + 'audioConnection') {
+        saved.ariaDisabled === null ? node.removeAttribute('aria-disabled') : node.setAttribute('aria-disabled', saved.ariaDisabled);
+        saved.title === null ? node.removeAttribute('title') : node.setAttribute('title', saved.title);
+      }
       decorations.delete(node);
     }
     function reconcileDecorations(f) {
@@ -301,6 +307,10 @@
       for (const node of document.querySelectorAll(CUSTOM)) {
         if (buttons.some(button => node.id === 'control-bar-extend-btn-' + button.buttonId)) {
           wanted.add(node); decorate(node);
+          if (node.id === 'control-bar-extend-btn-' + PREFIX + 'audioConnection') {
+            if (node.getAttribute('aria-disabled') !== String(audioPending)) node.setAttribute('aria-disabled', String(audioPending));
+            if (node.getAttribute('title') !== (audioFailure?.message || '')) node.setAttribute('title', audioFailure?.message || '');
+          }
         }
       }
       for (const [node, saved] of decorations) if (!wanted.has(node) || !node.isConnected) restore(node, saved);
@@ -316,6 +326,13 @@
           add('minutes', room.minutes === 'start' ? room.labels.startMinutes : room.labels.pauseMinutes, result.length ? '0' : '1');
       }
       if (invitation(f, 'guest_invite').visible) add('guest_invite', { zh: '邀请嘉宾', en: 'Invite guests' }, '0');
+      if (typeof getAudioState === 'function' && typeof setAudioConnected === 'function') {
+        const audio = getAudioState();
+        const label = audioPending ? { zh: '正在切换音频连接…', en: 'Changing audio connection…' } :
+          audioFailure ? { zh: '音频连接失败，点击重试', en: 'Audio connection failed — retry' } :
+          audio.disconnected ? { zh: '连接音频', en: 'Connect audio' } : { zh: '断开音频', en: 'Disconnect audio' };
+        add('audioConnection', label, '0');
+      }
       return result;
     }
     function reconcileButtons(f) {
@@ -486,6 +503,8 @@
         sessionKey: active(f) ? f.session.sessionKey : null,
         pending: !configured ? 'UI_NOT_CONFIGURED' : !disposed && !selectors ? 'PROVIDER_UI_NOT_LOADED' : null,
         isUserLogined: policy.isUserLogined,
+        audioConnection: typeof getAudioState === 'function' ? { ...getAudioState(), pending: audioPending,
+          error: audioFailure && { ...audioFailure } } : null,
         effective: { invite: invitation(f), guestInvite: invitation(f, 'guest_invite'), participantDetail: profileEnabled(f),
           voteHidden: configured && !disposed && policy.buttons.vote.showAsAction === 'never',
           feedbackHidden: configured && !disposed && policy.buttons.feedback.showAsAction === 'never',
@@ -528,7 +547,8 @@
       const custom = target.closest(CUSTOM);
       if (custom) {
         const button = desiredButtons(f).find(button => custom.id === 'control-bar-extend-btn-' + button.buttonId);
-        if (!button || disabled(custom) || !event.isTrusted) return stop(event);
+        if (!button || disabled(custom) || !event.isTrusted ||
+            button.buttonId === PREFIX + 'audioConnection' && audioPending) return stop(event);
         if (event.type !== 'click' && !isKey) return;
         pendingCustom = { eventName: button.eventName, sessionKey: f.session.sessionKey, at: Date.now() };
         if (isKey) { stop(event); vendor.store.dispatch(openActions.clickCustomerButton({ eventName: button.eventName })); }
@@ -562,6 +582,29 @@
         throw error('CONFERENCE_CHANGED', 'Provider invitation identifiers no longer match the actual conference');
       return publish(invite.buttonId, f);
     }
+    async function changeAudio(f) {
+      if (audioPending || typeof setAudioConnected !== 'function') return;
+      const connected = audioFailure ? audioFailure.requestedConnected : getAudioState().disconnected === true;
+      const sessionKey = f.session.sessionKey;
+      audioPending = true;
+      audioFailure = null;
+      profilesDirty = true;
+      schedule();
+      try {
+        const receipt = await setAudioConnected(connected, sessionKey);
+        const current = facts();
+        if (!active(current) || current.session.sessionKey !== sessionKey)
+          throw error('CONFERENCE_CHANGED', 'The audio choice belongs to a retired meeting');
+        if (receipt?.configured !== true || receipt.active !== true || receipt.connected !== connected ||
+            !connected && (receipt.sendStopped !== true || receipt.receiveStopped !== true))
+          throw error('AUDIO_CONNECTION_UNCONFIRMED', 'The provider did not confirm both audio directions');
+      } catch (failure) {
+        // An operation failure is visible and retryable, not a successful UI
+        // toggle or a reason to weaken the room's persistent security policy.
+        audioFailure = { code: failure.code || 'AUDIO_CONNECTION_FAILED',
+          message: String(failure.message || failure), requestedConnected: connected };
+      } finally { audioPending = false; profilesDirty = true; schedule(); }
+    }
     function customerClick(event) {
       const name = event?.data?.eventName;
       if (!configured || disposed || typeof name !== 'string' || !name.startsWith(EVENT_PREFIX)) return;
@@ -571,6 +614,7 @@
       if (!pending || pending.eventName !== name || pending.sessionKey !== f.session.sessionKey || Date.now() - pending.at > 5000 ||
           event.retCode !== '0' || !active(f) || !button ||
           identity(event.data?.content?.confID) !== identity(common.getConfDisplayId(f.info.displayConferenceID, f.info.conferenceID))) return;
+      if (button.buttonId === PREFIX + 'audioConnection') { changeAudio(f); return; }
       publish(button.buttonId.slice(PREFIX.length), f);
     }
     const observer = new MutationObserver(() => { profilesDirty = true; schedule(); });
@@ -598,6 +642,6 @@
       vendor.store.dispatch(vendor.actions.setCustomCapabilities({ inviteThirdUser: false }));
       activeButtons = [];
     }
-    return Object.freeze({ configure, state, ensure, dispose, handleInvite, directoryTarget, directoryCurrent });
+    return Object.freeze({ configure, state, ensure, dispose, handleInvite, directoryTarget, directoryCurrent, refresh: schedule });
   };
 })();

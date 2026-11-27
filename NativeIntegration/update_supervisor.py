@@ -4,6 +4,7 @@ import base64
 from contextlib import contextmanager
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -18,9 +19,14 @@ import tempfile
 import time
 
 
-DESKTOP_IDS = ('cn.edu.hit.welink.native.desktop', 'hit-welink-native.desktop')
-APM_PACKAGE = 'cn.edu.hit.welink.native.apm'
-BUILD = re.compile(r'hit-native-linux-ia32-(r45\.(0|[1-9][0-9]*))\Z')
+# Isolated Python (-I) omits the script directory from sys.path. Load only the
+# identity dependency colocated with this trusted supervisor, never from cwd.
+sys.dont_write_bytecode = True
+_spec = importlib.util.spec_from_file_location('update_native_product', Path(__file__).with_name('native_product.py'))
+_product = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_product)
+PRODUCTS, parse_build, parse_metadata = _product.PRODUCTS, _product.parse_build, _product.parse_metadata
+assert_profile_product = _product.assert_profile_product
 HASH = re.compile(r'[a-f0-9]{64}\Z')
 SESSION_ENVIRONMENT = ('HOME', 'PATH', 'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'XDG_RUNTIME_DIR',
                        'DBUS_SESSION_BUS_ADDRESS', 'LANG', 'LC_ALL', 'XDG_CONFIG_HOME',
@@ -125,11 +131,15 @@ def launcher_profile_gate(arguments):
             # Even a correctly identified but previously unlocked inherited FD
             # must acquire a REAL lock. An environment flag is never authority.
             fcntl.flock(inherited, fcntl.LOCK_SH)
+            product = image_identity(installed_image())['product']
+            assert_profile_product(profile, product, package_context(product), claim=True)
             return
         launcher = installed_image() / 'resources/app/native/launch-welink'
         if mode != '--launch-profile-gate' or len(arguments) < 3 or Path(arguments[2]).resolve() != launcher:
             raise RuntimeError('Profile gate may launch only its installed immutable launcher')
         fcntl.flock(fd, fcntl.LOCK_SH)
+        product = image_identity(installed_image())['product']
+        assert_profile_product(profile, product, package_context(product), claim=True)
         os.set_inheritable(fd, True)
         environment = dict(os.environ, WELINK_NATIVE_PROFILE_GATE_FD=str(fd))
         os.execve('/usr/bin/bash', ['/usr/bin/bash', str(launcher), *arguments[3:]], environment)
@@ -143,6 +153,19 @@ def installed_image():
     if supervisor != image / 'resources/app/native/update_supervisor.py':
         raise RuntimeError('Native update supervisor must run from its installed image')
     return image
+
+
+def image_identity(image):
+    metadata = json.loads((image / 'resources/app/native/build.json').read_bytes())
+    return parse_metadata(metadata, json.loads((image / 'resources/app/package.json').read_bytes()))
+
+
+def package_context(product):
+    package = os.environ.get('WELINK_NATIVE_APM_PACKAGE') or None
+    if ((package and (package != product['packageName'] + '.apm' or os.environ.get('IS_ACE_ENV') != '1' or os.environ.get('APM_PKG_NAME') != package)) or
+            (not package and (os.environ.get('IS_ACE_ENV') == '1' or os.environ.get('APM_PKG_NAME')))):
+        raise RuntimeError('Native product does not match the active package environment')
+    return package
 
 
 def signed_manifest(work):
@@ -165,19 +188,21 @@ def signed_manifest(work):
             os.close(fd)
     manifest = json.loads(data.decode('utf-8'))
     current = json.loads((base / 'resources/app/native/build.json').read_text())['build']
-    current_match = BUILD.fullmatch(current)
-    target_match = BUILD.fullmatch(manifest.get('build', ''))
-    if manifest.get('format') != 1 or not current_match or not target_match or int(target_match[2]) <= int(current_match[2]) or manifest.get('version') != target_match[1] or not re.fullmatch(r'[a-f0-9]{40}', manifest.get('sourceCommit', '')):
-        raise RuntimeError('Invalid signed native release identity or downgrade')
+    current_match = image_identity(base)
+    target_match = parse_build(manifest.get('build'))
+    if (manifest.get('format') != 1 or not target_match or target_match['product'] != current_match['product'] or
+            target_match['revision'] <= current_match['revision'] or manifest.get('version') != target_match['version'] or
+            not re.fullmatch(r'[a-f0-9]{40}', manifest.get('sourceCommit', ''))):
+        raise RuntimeError('Invalid signed native release identity, cross-product update or downgrade')
     entries = manifest.get('installers')
     if not isinstance(entries, list) or not 1 <= len(entries) <= 100:
         raise RuntimeError('Invalid signed installer list')
     bases, assets = set(), set()
     for item in entries:
-        match = BUILD.fullmatch(item.get('base', ''))
-        if not match or int(match[2]) >= int(target_match[2]) or not HASH.fullmatch(item.get('baseCheckerSha256', '')):
+        match = parse_build(item.get('base')) if isinstance(item, dict) else None
+        if not match or match['product'] != target_match['product'] or match['revision'] >= target_match['revision'] or not HASH.fullmatch(item.get('baseCheckerSha256', '')):
             raise RuntimeError('Invalid signed baseline')
-        if item.get('asset') != 'install-' + target_match[1] + '-from-' + match[1] + '.py' or item['base'] in bases or item['asset'] in assets:
+        if item.get('asset') != 'install-' + target_match['version'] + '-from-' + match['version'] + '.py' or item['base'] in bases or item['asset'] in assets:
             raise RuntimeError('Unsafe or ambiguous signed installer')
         bases.add(item['base']); assets.add(item['asset'])
     integration = manifest.get('integration', {})
@@ -291,12 +316,10 @@ def readiness(value, token, build, image, profile):
     return pid
 
 
-def apm_context():
-    package = os.environ.get('WELINK_NATIVE_APM_PACKAGE')
+def apm_context(product):
+    package = package_context(product)
     if not package:
         return None
-    if package != APM_PACKAGE or os.environ.get('IS_ACE_ENV') != '1' or os.environ.get('APM_PKG_NAME') != package:
-        raise RuntimeError('Native APM updates must remain inside their Amber PM application')
     ancestor = os.environ.get('WELINK_NATIVE_APM_SUPERVISOR_PID', '')
     if not ancestor.isdecimal() or int(ancestor) <= 1:
         raise RuntimeError('Missing APM package lifetime supervisor')
@@ -317,24 +340,30 @@ class Transaction:
         self.work = work
         private(work)
         self.request = json.loads(file_bytes(work / 'request.json', 65536))
-        self.apm_package = apm_context()
-        if self.request.get('apmPackage') != self.apm_package:
-            raise RuntimeError('Update request APM context differs from the running supervisor')
         self.base = installed_image()
         if self.request.get('baseImage') != str(self.base):
             raise RuntimeError('Update transaction baseline differs from the supervisor installed image')
+        self.identity = image_identity(self.base)
+        self.product = self.identity['product']
+        if self.request.get('product', 'hit') != self.product['id']:
+            raise RuntimeError('Update request product differs from the running supervisor')
+        self.apm_package = apm_context(self.product)
+        if self.request.get('apmPackage') != self.apm_package:
+            raise RuntimeError('Update request APM context differs from the running supervisor')
         self.profile = Path(self.request['profile'])
         self.home = Path.home().resolve()
         if self.base.resolve() != self.base or self.profile.resolve() != self.profile or (not self.profile.is_dir() and not recovering) or (self.profile.exists() and self.profile.stat().st_uid != os.getuid()):
             raise RuntimeError('Noncanonical base or explicit native profile')
+        assert_profile_product(self.profile, self.product, self.apm_package, home=self.home)
         self.manifest, self.installer = signed_manifest(work)
-        self.target = self.base.parent.parent / ('hit-welink-native-' + self.manifest['version']) / 'image'
+        self.target = self.base.parent.parent / (self.product['stateName'] + '-' + self.manifest['version']) / 'image'
         self.unit = 'welink-native-new-' + work.name + '.service'
         self.systemd = self.request['systemd'] is True
         if self.apm_package and self.systemd:
             raise RuntimeError('APM updates must not dispatch through host systemd')
         self.child = None
-        self.journal = {'phase': 'staging', 'profile': str(self.profile), 'base': str(self.base), 'target': str(self.target), 'apmPackage': self.apm_package, 'files': []}
+        self.journal = {'phase': 'staging', 'profile': str(self.profile), 'base': str(self.base), 'target': str(self.target),
+                        'product': self.product['id'], 'apmPackage': self.apm_package, 'files': []}
         self.backup = None
         self.lock = os.open(work.parent / ('profile-' + hashlib.sha256(os.fsencode(self.profile)).hexdigest() + '.lock'), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -441,6 +470,7 @@ class Transaction:
             self._backup_and_activate_locked()
 
     def _backup_and_activate_locked(self):
+        assert_profile_product(self.profile, self.product, self.apm_package, home=self.home)
         if profile_processes(self.profile):
             raise RuntimeError('Another instance owns this profile')
         self.save('backing-up')
@@ -473,9 +503,9 @@ class Transaction:
         self.journal['profileStat'] = [self.profile.stat().st_dev, self.profile.stat().st_ino]
         self.journal['backupStat'] = [self.backup.stat().st_dev, self.backup.stat().st_ino]
         desktop_id = self.request['desktopId']
-        if desktop_id not in ((self.apm_package + '.desktop',) if self.apm_package else DESKTOP_IDS):
+        if desktop_id not in ((self.apm_package + '.desktop',) if self.apm_package else self.product['desktopIds']):
             raise RuntimeError('Unsupported installed desktop identity')
-        paths = [self.home / '.local/bin' / ('hit-welink-native-apm' if self.apm_package else 'hit-welink-native'),
+        paths = [self.home / '.local/bin' / (self.product['stateName'] + ('-apm' if self.apm_package else '')),
                  self.home / '.local/share/applications' / desktop_id]
         if self.request.get('autostartFile'):
             paths.append(Path(self.request['autostartFile']))
@@ -510,8 +540,11 @@ class Transaction:
         self.save('activated')
 
     def launch(self, image, receipt=False):
-        if apm_context() != self.apm_package:
+        if apm_context(self.product) != self.apm_package:
             raise RuntimeError('Application restart lost its APM context')
+        if image_identity(image)['product'] != self.product:
+            raise RuntimeError('Application restart image belongs to another product')
+        assert_profile_product(self.profile, self.product, self.apm_package, home=self.home)
         environment = dict(os.environ, HOME=str(self.home), PATH='/usr/bin:/bin', WELINK_NATIVE_PROFILE_DIR=str(self.profile))
         for name in list(environment):
             if name.startswith(('WELINK_NATIVE_UPDATE_', 'NODE_', 'LD_', 'OPENSSL_', 'PYTHON')) or name in ('ELECTRON_RUN_AS_NODE', 'WELINK_NATIVE_PROFILE_GATE_FD'):
@@ -550,6 +583,8 @@ class Transaction:
             if receipt.exists():
                 value = json.loads(file_bytes(receipt, 16384))
                 pid = readiness(value, self.request['token'], self.manifest['build'], self.target, self.profile)
+                if value.get('apmPackage') != self.apm_package:
+                    raise RuntimeError('Updated application changed its package environment')
                 if self.apm_package:
                     process = Path('/proc') / str(pid)
                     # Electron's process-title handling can clear /proc/environ
@@ -593,6 +628,9 @@ class Transaction:
         self.launch(self.base)
 
     def _restore_profile_and_integration_locked(self):
+        assert_profile_product(self.profile, self.product, self.apm_package, home=self.home)
+        if self.backup.exists():
+            assert_profile_product(self.backup, self.product, self.apm_package, home=self.home)
         for item in self.journal['files']:
             current = snapshot(Path(item['path']))
             if current != item['before'] and current != item['installed']:
@@ -623,7 +661,8 @@ class Transaction:
     def recover(self):
         journal = json.loads(file_bytes(self.work / 'journal.json', 1024 * 1024))
         if (journal.get('profile') != str(self.profile) or journal.get('base') != str(self.base) or
-                journal.get('target') != str(self.target) or journal.get('apmPackage') != self.apm_package):
+                journal.get('target') != str(self.target) or journal.get('apmPackage') != self.apm_package or
+                journal.get('product', 'hit') != self.product['id']):
             raise RuntimeError('Recovery journal does not match the signed transaction')
         if journal.get('phase') in ('complete', 'rolled-back'):
             raise RuntimeError('This transaction is already complete; refusing to restore a stale profile backup')

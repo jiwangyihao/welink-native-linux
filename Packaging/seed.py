@@ -12,10 +12,12 @@ import sys
 ROOT = Path(__file__).resolve().parent
 TOOLS = ROOT / "tools" if (ROOT / "tools").is_dir() else ROOT.parent / "NativeBuild"
 sys.path.insert(0, str(TOOLS))
+if not (TOOLS / "native_product.py").is_file():
+    sys.path.insert(0, str(ROOT.parent / "NativeIntegration"))
+from native_product import PRODUCTS, for_vendor, parse_build, parse_metadata
 from delta import apply_patch, literal_size, make_patch
 
 HASH = re.compile(r"[0-9a-f]{64}\Z")
-VERSION = re.compile(r"hit-native-linux-ia32-(r45\.(?:0|[1-9][0-9]*))\Z")
 ELECTRON = frozenset(("electron", "chrome_crashpad_handler", "chrome_100_percent.pak",
     "chrome_200_percent.pak", "resources.pak", "icudtl.dat", "snapshot_blob.bin",
     "v8_context_snapshot.bin", "libEGL.so", "libGLESv2.so", "libffmpeg.so",
@@ -53,22 +55,35 @@ def public_literal(name):
         return True  # Hash-locked ws/proxy dependencies with original open-source notices.
     return (name.startswith("resources/app/native/") and
             not name.startswith("resources/app/native/vendor/")) or name.startswith(
-                "resources/app/libraries/node_extends/node-ffi/") or name == (
-                "resources/app/shared/meeting_link_admission.js")
+                "resources/app/libraries/node_extends/node-ffi/") or name in (
+                "resources/app/shared/meeting_link_admission.js",
+                "resources/app/native_product.js", "resources/app/native_product.py",
+                "resources/app/native_products.json")
 
 
-def create(image, inputs, output, source_commit):
+def image_identity(image, selected=None):
+    image = Path(image)
+    identity = json.loads((image / "resources/app/native/build.json").read_bytes())
+    parsed = parse_metadata(identity, json.loads((image / "resources/app/package.json").read_bytes()))
+    product = parsed["product"]
+    if selected is not None and selected != product["id"]:
+        raise ValueError("Selected product does not match the native image/vendor identity")
+    return parsed
+
+
+def create(image, inputs, output, source_commit, product=None):
     """Only a publisher runs this; output contains no complete proprietary inputs."""
     image, inputs, output = (Path(p).resolve() for p in (image, inputs, output))
     if output.exists():
         raise ValueError("Refusing existing seed directory")
     if not re.fullmatch(r"[0-9a-f]{40}", source_commit):
         raise ValueError("Require the committed public source identity")
-    identity = json.loads((image / "resources/app/native/build.json").read_text())
-    match = VERSION.fullmatch(identity["build"])
-    if not match:
-        raise ValueError("Unsupported native image identity")
-    if (inputs / "image-inputs.lock.json").read_bytes() != (TOOLS / "image-inputs.lock.json").read_bytes():
+    parsed = image_identity(image, product)
+    product = parsed["product"]
+    build = product["buildPrefix"] + "-" + parsed["version"]
+    if for_vendor(json.loads((inputs / "vendor-app/package.json").read_bytes())) != product:
+        raise ValueError("Input vendor identity differs from the native image")
+    if (inputs / "image-inputs.lock.json").read_bytes() != (TOOLS / product["inputLock"]).read_bytes():
         raise ValueError("Image inputs differ from the published acquisition lock")
     output.mkdir(mode=0o755)
     payload = output / "payload"
@@ -130,10 +145,10 @@ def create(image, inputs, output, source_commit):
             else:
                 copied += 1
         records[name] = item
-    manifest = {"format": 1, "build": identity["build"], "version": match.group(1),
-                "sourceCommit": source_commit, "files": records}
+    manifest = {"format": 1, "build": build, "version": parsed["version"],
+                "product": product["id"], "sourceCommit": source_commit, "files": records}
     (output / "seed.json").write_text(json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n")
-    print(json.dumps({"seed": str(output), "build": identity["build"], "files": len(records),
+    print(json.dumps({"seed": str(output), "build": build, "files": len(records),
                       "privateInputCopies": copied, "vendorPatches": patched,
                       "vendorLiteralBytes": literal_bytes}), flush=True)
     return manifest
@@ -141,10 +156,11 @@ def create(image, inputs, output, source_commit):
 
 def load(root):
     value = json.loads((Path(root) / "seed.json").read_bytes())
-    if value.get("format") != 1 or not VERSION.fullmatch(value.get("build", "")):
+    parsed = parse_build(value.get("build"))
+    if value.get("format") != 1 or not parsed:
         raise ValueError("Unsupported package seed")
-    if value.get("version") != VERSION.fullmatch(value["build"]).group(1):
-        raise ValueError("Inconsistent package version")
+    if value.get("version") != parsed["version"] or value.get("product", parsed["product"]["id"]) != parsed["product"]["id"]:
+        raise ValueError("Inconsistent package product/version")
     files = value.get("files")
     if not isinstance(files, dict) or not 0 < len(files) <= 20000:
         raise ValueError("Invalid package inventory")
@@ -174,11 +190,26 @@ def load(root):
                 raise ValueError("Invalid input digest")
         else:
             raise ValueError("Unsupported image source")
+    name = "resources/app/native/build.json"
+    record = files.get(name, {})
+    path = Path(root) / "payload" / name
+    if (record.get("source") != "payload" or path.is_symlink() or not path.is_file() or
+            path.stat().st_size != record.get("size") or digest(path) != record.get("sha256")):
+        raise ValueError("Package build metadata does not match its recipe")
+    product = parsed["product"]
+    metadata = parse_metadata(json.loads(path.read_bytes()),
+        {"productName": product["vendorProduct"], "version": product["vendorVersion"]})
+    if metadata != parsed:
+        raise ValueError("Package build metadata does not match its product/version")
     return value
 
 
 def verify(image, manifest, namespace_sandbox=False):
     image = Path(image)
+    parsed = image_identity(image)
+    if (manifest["build"] != parsed["product"]["buildPrefix"] + "-" + parsed["version"] or
+            manifest["version"] != parsed["version"]):
+        raise ValueError("Installed image product/version differs from the package seed")
     actual = {p.relative_to(image).as_posix() for p in image.rglob("*") if not p.is_dir() or p.is_symlink()}
     if actual != set(manifest["files"]):
         raise ValueError("Installed image differs from package file set")

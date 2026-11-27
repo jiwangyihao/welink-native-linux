@@ -1,0 +1,33 @@
+{
+  "hit": {
+    "id": "hit",
+    "vendorProduct": "HIT APP",
+    "vendorVersion": "7.47.6",
+    "buildPrefix": "hit-native-linux-ia32",
+    "versionMajor": 45,
+    "packageName": "cn.edu.hit.welink.native",
+    "stateName": "hit-welink-native",
+    "desktopIds": [
+      "cn.edu.hit.welink.native.desktop",
+      "hit-welink-native.desktop"
+    ],
+    "inputLock": "image-inputs.lock.json",
+    "overridesManifest": "vendor-overrides.json",
+    "channelManifest": "https://github.com/jiwangyihao/welink-native-linux/releases/latest/download/native-update.json"
+  },
+  "welink": {
+    "id": "welink",
+    "vendorProduct": "WeLink",
+    "vendorVersion": "7.59.1",
+    "buildPrefix": "welink-native-linux-ia32",
+    "versionMajor": 46,
+    "packageName": "io.github.jiwangyihao.welink.native",
+    "stateName": "welink-native",
+    "desktopIds": [
+      "io.github.jiwangyihao.welink.native.desktop"
+    ],
+    "inputLock": "image-inputs.welink.lock.json",
+    "overridesManifest": "vendor-overrides.welink.json",
+    "channelManifest": "https://github.com/jiwangyihao/welink-native-linux/releases/download/welink-native-channel/native-update.json"
+  }
+}

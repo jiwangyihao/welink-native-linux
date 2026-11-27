@@ -54,7 +54,7 @@ const PROTOCOL = 'welink-native-web/1';
 const OPERATIONS = new Set(['initialize', 'devices.list', 'device.select', 'conference.join',
   'conference.joinAnonymous', 'conference.joinLink', 'conference.invite', 'participant.rename', 'language.set', 'audio.noise.set', 'features.get',
   'conference.joinOffline',
-  'conference.leave', 'conference.end', 'audio.setEnabled', 'video.setEnabled', 'screen.start', 'screen.stop',
+  'conference.leave', 'conference.end', 'audio.setEnabled', 'audio.setConnected', 'video.setEnabled', 'screen.start', 'screen.stop',
   'screen.audioInputs', 'recording.capabilities', 'recording.start', 'recording.stop',
   'screen.setPermission', 'screen.permission',
   'background.state', 'background.choose', 'background.apply', 'background.clear',
@@ -62,7 +62,7 @@ const OPERATIONS = new Set(['initialize', 'devices.list', 'device.select', 'conf
   'recording.requestPermission', 'recording.answerPermission', 'recording.grant',
   'watermark.set', 'watermark.state', 'watermark.ensure', 'ui.configure', 'ui.state',
   'capabilities.get', 'error.describe', 'call.p2p.start', 'call.p2p.cancel', 'call.outbound.state',
-  'state.get', 'window.show', 'window.p2pMini.toggle', 'session.logout', 'dispose', ...Object.keys(MANAGEMENT_CAPABILITIES)]);
+  'state.get', 'state.peek', 'window.show', 'window.p2pMini.toggle', 'session.logout', 'dispose', ...Object.keys(MANAGEMENT_CAPABILITIES)]);
 const SERVICE_HEADERS = new Set(['x-invoke-from', 'x-cms-type', 'x-query-type',
   'x-conference-authorization', 'x-password', 'x-login-type']);
 const TOKEN_PATH = '/v1/usg/acs/token';
@@ -156,6 +156,7 @@ class MeetingNativeWeb extends EventEmitter {
     this.selectedSource = null;
     this.screenStartPending = false;
     this.shareAudioEnabled = false;
+    this.audioDisconnected = false;
     this.nativeCapabilityConfiguration = new Map();
     this.nativeCapabilityRevisions = new Map();
     this.outputRequest = null;
@@ -668,6 +669,7 @@ class MeetingNativeWeb extends EventEmitter {
       const session = this.voiceSession();
       this.voiceRequested = !!session?.requested();
       let result = await this.callPage('initialize', { sdkLog: !!this.options.sdkLog,
+        audioDisconnected: this.audioDisconnected,
         voiceHost: !!owner.anonymous || (owner.origin === this.origin && typeof this.options.getVoiceSession === 'function'),
         voiceScope: owner.anonymous ? 'anonymous-room-memory' : 'local-account',
         voiceEnabled: this.voiceRequested, voiceUnavailable: this.voiceRequested && !session.allowed() });
@@ -740,7 +742,7 @@ class MeetingNativeWeb extends EventEmitter {
       return Promise.reject(failure('ACCOUNT_MEDIA_REQUIRED', 'Native account handoff requires the primary media window'));
     const invocation = 'window.__welinkNativeMeeting.invoke(' + JSON.stringify(operation) + ',' + JSON.stringify(params) + ')';
     const userGesture = ['conference.join', 'conference.joinAnonymous', 'conference.joinLink',
-      'audio.setEnabled', 'video.setEnabled', 'screen.start', 'recording.start', 'device.select'].includes(operation);
+      'audio.setEnabled', 'audio.setConnected', 'video.setEnabled', 'screen.start', 'recording.start', 'device.select'].includes(operation);
     return this.runMediaRequest(window, () => window.webContents.executeJavaScript(invocation, userGesture))
       .then(reply => {
         this.requireMediaOwner(owner, window);
@@ -885,6 +887,8 @@ class MeetingNativeWeb extends EventEmitter {
         return task;
       }
       if (name === 'media-state') this.lastMediaState = data;
+      if (name === 'media-state' && data?.joined && typeof data.audioConnection?.connected === 'boolean')
+        this.audioDisconnected = data.audioConnection.disconnected === true;
       if (name === 'media-state' && data?.joined && this.mediaOrigin === this.origin && this.p2p?.state().pending) {
         const call = this.p2p.state();
         if (String(data.conferenceId) === call.conferenceID &&
@@ -2073,6 +2077,8 @@ class MeetingNativeWeb extends EventEmitter {
       if (params[field] !== undefined && typeof params[field] !== 'boolean')
         throw failure('INVALID_ARGUMENT', 'Media choices must be explicit booleans');
     }
+    if (params.disconnectAudio !== undefined && typeof params.disconnectAudio !== 'boolean')
+      throw failure('INVALID_ARGUMENT', 'Audio disconnection must be an explicit boolean');
     requireOnlineLinkVariant(params, false);
     let site;
     if (params.site_url !== undefined) {
@@ -2107,6 +2113,7 @@ class MeetingNativeWeb extends EventEmitter {
         ['confId', 'password', 'name', 'openMic', 'openCamera'];
     const request = {};
     for (const field of fields) if (params[field] !== undefined) request[field] = params[field];
+    if (params.disconnectAudio !== undefined) request.disconnectAudio = params.disconnectAudio;
     return { origin, params: Object.freeze(request) };
   }
 
@@ -2180,6 +2187,8 @@ class MeetingNativeWeb extends EventEmitter {
     this.requireOwnerEpoch(epoch);
     if (this.lastMediaState?.joined || this.offline?.active)
       throw failure('ALREADY_IN_CONFERENCE', 'Leave the current conference before starting a call');
+    if (params.disconnectAudio !== undefined && typeof params.disconnectAudio !== 'boolean')
+      throw failure('INVALID_ARGUMENT', 'Audio disconnection must be an explicit boolean');
     const context = await this.options.getCallContext();
     this.requireOwnerEpoch(epoch);
     try {
@@ -2207,13 +2216,15 @@ class MeetingNativeWeb extends EventEmitter {
     };
     check();
     if (this.mediaOrigin !== this.origin || this.mediaOwner.anonymous) await this.prepareAnonymousSession(this.origin, epoch, false);
+    this.audioDisconnected = context.disconnectAudio === true;
     check(); await this.initialize(); check(); await this.ensureMeetingPolicies(); check();
+    await this.callPage('audio.setConnected', { connected: !this.audioDisconnected }); check();
     await this.callPage('call.p2p.watch', { attemptId: context.attemptId, conferenceID: created.conferenceID });
     check(); const nonce = await this.createJoinNonce(); check();
     const chair = created.conference.passwordEntry?.find(entry => entry.conferenceRole === 'chair');
     await this.showMeetingWindow(); check();
     const joined = await this.callPage('conference.join', { confId: created.conferenceID, password: chair?.password || '',
-      name: context.callerInfo.nickname, openCamera: context.isVideo, openMic: true, nonce });
+      name: context.callerInfo.nickname, openCamera: context.isVideo, openMic: !this.audioDisconnected, nonce });
     check();
     if (!joined?.joined || String(joined.conferenceId) !== created.conferenceID || !joined.participantId)
       throw failure('P2P_JOIN_UNCONFIRMED', 'The caller was not admitted to the created conference');
@@ -2282,6 +2293,19 @@ class MeetingNativeWeb extends EventEmitter {
 
   execute(operation, params = {}) {
     if (!OPERATIONS.has(operation)) return Promise.reject(failure('UNSUPPORTED_OPERATION', 'Unknown meeting operation'));
+    if (operation === 'state.peek') {
+      if (this.disposed || this.retiring || this.loggingOut)
+        return Promise.reject(failure('SESSION_LOGOUT_IN_PROGRESS', 'The current media owner is retiring'));
+      // Offline admission owns a separate window and never needs to create the
+      // account provider window. Neither branch may initialize a provider.
+      if (this.offline?.active) return this.offline.peekState();
+      if (!this.window || this.window.isDestroyed())
+        return Promise.resolve({ ready: false, joined: false, source: 'native-media-owner' });
+      if (!this.ready)
+        return Promise.reject(failure('ENGINE_NOT_READY', 'The existing provider cannot yet report current media state'));
+      const owner = this.mediaOwner, window = this.window;
+      return this.callPage('state.get', {}).then(result => { this.requireMediaOwner(owner, window); return result; });
+    }
     if (operation.startsWith('moderation.')) {
       if (this.disposed || this.retiring || this.loggingOut)
         return Promise.reject(failure('MODERATION_SESSION_RETIRED', 'The conference moderation owner is retiring'));
@@ -2336,6 +2360,7 @@ class MeetingNativeWeb extends EventEmitter {
         return this.offline.setDevice(operation === 'audio.setEnabled' ? 'microphone' : 'camera', params.enabled);
       if (operation === 'devices.list') return this.offline.active.view?.request('devices') ?? Promise.resolve([]);
       if (operation === 'device.select') return this.offline.selectDevice(params);
+      if (operation === 'audio.setConnected') return this.offline.setAudioConnected(params.connected, params);
       if (operation === 'conference.join' || operation === 'conference.joinAnonymous' || operation === 'conference.joinLink')
         return Promise.reject(failure('CONFERENCE_BUSY','Leave the active offline conference first'));
     }
@@ -2432,6 +2457,14 @@ class MeetingNativeWeb extends EventEmitter {
       if (disposeScreenStop || disposeRecordingStop)
         this.serial = Promise.allSettled([this.serial, disposeScreenStop, disposeRecordingStop]).then(() => {});
     }
+    if (operation === 'audio.setConnected' && params.connected === false && this.ready &&
+        !this.disposed && !this.retiring && !this.loggingOut) {
+      // Reach the page's synchronous privacy gate even while another command
+      // is waiting for capture permission. Its receipt still awaits SDK work.
+      const stopping = this.callPage(operation, params);
+      this.serial = Promise.allSettled([this.serial, stopping]).then(() => {});
+      return stopping;
+    }
     if (operation === 'screen.stop') {
       this.cancelScreenStart();
       // Deliver cancellation now, not after an unresolved start/picker. The
@@ -2488,6 +2521,11 @@ class MeetingNativeWeb extends EventEmitter {
       if (initializationRetirement && requestOwner.retired && operation === 'initialize')
         return this.initialize();
       this.requireMediaOwner(requestOwner);
+      if (operation === 'initialize' && params.disconnectAudio !== undefined) {
+        if (typeof params.disconnectAudio !== 'boolean') throw failure('INVALID_ARGUMENT', 'Audio disconnection must be boolean');
+        this.audioDisconnected = params.disconnectAudio;
+      }
+      if (admission) this.audioDisconnected = params.disconnectAudio === true;
       if (operation === 'initialize') return this.initialize();
       if (operation === 'conference.joinAnonymous' || operation === 'conference.joinLink') {
         const owner = await this.prepareAnonymousSession(admission.origin, ownerEpoch);
@@ -2497,6 +2535,8 @@ class MeetingNativeWeb extends EventEmitter {
           await this.initialize('/j');
           this.requireOwnerEpoch(ownerEpoch);
           this.requireMediaOwner(owner);
+          await this.callPage('audio.setConnected', { connected: !this.audioDisconnected });
+          this.requireOwnerEpoch(ownerEpoch);
           await this.showMeetingWindow();
           this.requireOwnerEpoch(ownerEpoch);
           const result = await this.callPage(operation, params);
@@ -2561,6 +2601,8 @@ class MeetingNativeWeb extends EventEmitter {
       if (operation === 'conference.join') {
         const owner = this.mediaOwner;
         await this.ensureMeetingPolicies();
+        await this.callPage('audio.setConnected', { connected: !this.audioDisconnected });
+        this.requireOwnerEpoch(ownerEpoch);
         const nonce = await this.createJoinNonce();
         this.requireOwnerEpoch(ownerEpoch);
         this.requireMediaOwner(owner);

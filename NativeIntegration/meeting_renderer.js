@@ -41,7 +41,7 @@ async function loadLibrary({ window, Pedestal }) {
   } else {
     libraryContext = { window, Pedestal, unloaded: false, callback: null };
     if (typeof window.addEventListener === 'function')
-      window.addEventListener('beforeunload', () => { libraryContext.unloaded = true; }, { once: true });
+      window.addEventListener('unload', () => { libraryContext.unloaded = true; }, { once: true });
     libraryPromise = (async () => {
       if (typeof window.notifyJsTupCallback !== 'function')
         throw failure('CALLBACK_UNAVAILABLE', 'The real conference notification dispatcher is not installed');
@@ -151,7 +151,7 @@ class RendererMeetingBridge extends EventEmitter {
     this.ipc.on(EVENT, this.eventListener);
     this.ipc.on(CONFIG_REQUEST, this.configListener);
     if (typeof this.window.addEventListener === 'function')
-      this.window.addEventListener('beforeunload', this.unloadListener);
+      this.window.addEventListener('unload', this.unloadListener);
   }
 
   get store() { return this.getStore(); }
@@ -175,7 +175,7 @@ class RendererMeetingBridge extends EventEmitter {
     this.ipc.removeListener(EVENT, this.eventListener);
     this.ipc.removeListener(CONFIG_REQUEST, this.configListener);
     if (typeof this.window.removeEventListener === 'function')
-      this.window.removeEventListener('beforeunload', this.unloadListener);
+      this.window.removeEventListener('unload', this.unloadListener);
     if (this.removeStopListener) { this.removeStopListener(); this.removeStopListener = null; }
     if (this.removeStartListener) { this.removeStartListener(); this.removeStartListener = null; }
     this.retirePending(failure('DISPOSED', 'The conference renderer bridge was disposed'));
@@ -626,7 +626,7 @@ class RendererMeetingBridge extends EventEmitter {
     return result;
   }
 
-  initializeMedia() {
+  initializeMedia(params = {}) {
     if (this.mediaPromise && this.mediaIntent === this.intent) return this.mediaPromise;
     const intent = this.intent;
     const pending = (async () => {
@@ -645,7 +645,7 @@ class RendererMeetingBridge extends EventEmitter {
       });
       ready.catch(() => {});
       try {
-        const initializing = this.callRegistered('initialize').then(capabilities => {
+        const initializing = this.callRegistered('initialize', params).then(capabilities => {
           if (intent !== this.intent || generation !== this.generation || this.logoutPromise)
             throw failure('SESSION_CHANGED', 'Media readiness belongs to a retired session');
           if (!capabilities || capabilities.event !== 'engine-ready' || !this.acceptEngine(capabilities) || !this.mediaReady)

@@ -98,10 +98,12 @@
         case 'join': watermark.ensure('meeting-ui'); value = await media.join(params.grant, params.context); break;
         case 'leave': value = await media.leave(); break;
         case 'stats': value = await media.stats(); break;
+        case 'state.get': value = media.snapshot(); break;
         case 'devices': value = await media.enumerateDevices(); break;
         case 'select': value = await media.setDevices(params); break;
         case 'microphone': value = await media.setMicrophone(params.enabled, params.policy); break;
         case 'camera': value = await media.setCamera(params.enabled, params.policy); break;
+        case 'audio.setConnected': value = await media.setAudioConnected(params.connected); break;
         case 'render.inspect': value = renderWindows.inspect(params); break;
         case 'render.capture': value = renderWindows.capture(params); break;
         case 'render.surface.inspect': value = renderWindows.surfaceEntries(params).receipt; break;

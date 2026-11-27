@@ -23,6 +23,7 @@
  * No runtime sidecar manifests or self-generated baselines are accepted. */
 #ifndef PEDESTAL_INTEGRITY_H
 #define PEDESTAL_INTEGRITY_H
+#include <stddef.h>
 #include "native_rpc.h"
 struct pedestal_integrity_asset {
     const char *relative_path;
@@ -32,4 +33,19 @@ __attribute__((visibility("default")))
 void pedestal_integrity_execute(const struct native_request *request,native_callback callback);
 __attribute__((visibility("default"))) int pedestal_integrity_dispatch(void);
 __attribute__((visibility("default"))) void pedestal_integrity_shutdown(void);
+
+/* Synchronous native-image asset read; no init, worker, pump or callback needed.
+ * relative must be a canonical app-relative path present in the compiled native
+ * manifest. Every opened path component must be nonsymlink; the file must be
+ * regular and no larger than max_bytes (1..PTRDIFF_MAX). No vendor-mode or
+ * runtime-sidecar baseline is accepted. The returned allocation contains exactly
+ * *length verified bytes, without an implicit NUL terminator, and remains valid
+ * independently of later changes to the file. Even an empty asset has an owned
+ * allocation. Call release_asset once per successful read (NULL is harmless).
+ * Returns 0 verified, 101 digest mismatch, 102 invalid/untrusted path, size,
+ * allocation, hash or I/O failure. On every failure, any supplied outputs are
+ * cleared to NULL/0; both output pointers are required for success. */
+__attribute__((visibility("default")))
+int pedestal_integrity_read_asset(const char *relative,size_t max_bytes,void **data,size_t *length);
+__attribute__((visibility("default"))) void pedestal_integrity_release_asset(void *data);
 #endif

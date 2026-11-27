@@ -14,9 +14,7 @@ REPO = HERE.parent
 sys.path.insert(0, str(HERE))
 import seed
 
-PACKAGE = "cn.edu.hit.welink.native"
-APPROOT = Path("opt/apps") / PACKAGE
-DEPENDENCIES = ("bash, python3 (>= 3.11), libc6-i386 (>= 2.41), innoextract (>= 1.9), "
+DEPENDENCIES = ("bash, python3 (>= 3.11), libc6-i386 (>= 2.41), "
                 "ca-certificates, zenity, x11-utils, xdg-utils, wmctrl, libglib2.0-bin, "
                 "pkexec, sudo, dbus-user-session, coreutils, desktop-file-utils, util-linux")
 LAUNCH = '''#!/bin/bash
@@ -51,12 +49,19 @@ def link(root, relative, target):
 
 def build(args):
     os.umask(0o022)
+    product = seed.image_identity(args.image, args.product)["product"]
+    PACKAGE = product["packageName"]
+    APPROOT = Path("opt/apps") / PACKAGE
+    command = "welink-native" if product["id"] == "hit" else "welink-native-standard"
+    title = "WeLink Native (HIT)" if product["id"] == "hit" else "WeLink Native"
+    title_zh = "WeLink 原生版（HIT，非官方）" if product["id"] == "hit" else "WeLink 原生版（非官方）"
+    extractor = "innoextract (>= 1.9)" if product["id"] == "hit" else "7zip | p7zip-full"
     args.output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".welink-deb-", dir=args.output) as temporary:
         tree = Path(temporary) / "package"
         app = tree / APPROOT
         app.mkdir(parents=True)
-        manifest = seed.create(args.image, args.inputs, app / "files", args.source_commit)
+        manifest = seed.create(args.image, args.inputs, app / "files", args.source_commit, product["id"])
         version = manifest["version"].removeprefix("r") + "-1"
         destination = args.output / f"{PACKAGE}_{version}_amd64.deb"
         if destination.exists() or destination.is_symlink():
@@ -67,30 +72,34 @@ def build(args):
             (files / name).chmod(0o755)
         tools = files / "tools"
         tools.mkdir()
-        for name in ("acquire.py", "acquire_image_inputs.py", "delta.py", "image-inputs.lock.json",
+        for name in ("acquire.py", "acquire_image_inputs.py", "extract_asar.py", "delta.py",
+                     "image-inputs.lock.json", "image-inputs.welink.lock.json",
                      "custom-background.integrity.json", "install_desktop.py"):
             shutil.copyfile(REPO / "NativeBuild" / name, tools / name)
+            (tools / name).chmod(0o644)
+        for name in ("native_product.py", "native_products.json"):
+            shutil.copyfile(REPO / "NativeIntegration" / name, tools / name)
             (tools / name).chmod(0o644)
         (files / "chrome-sandbox").chmod(0o4755)
         put(tree, APPROOT / "files/bin/launch", LAUNCH, 0o755)
         put(tree, APPROOT / "files/bin/setup", SETUP, 0o755)
-        info = {"appid": PACKAGE, "name": "WeLink Native (HIT, unofficial)", "version": version,
-                "arch": ["amd64"], "sourceCommit": args.source_commit}
+        info = {"appid": PACKAGE, "name": title + " (unofficial)", "version": version,
+                "arch": ["amd64"], "sourceCommit": args.source_commit, "product": product["id"]}
         put(tree, APPROOT / "info", json.dumps(info, indent=2) + "\n")
-        desktop = ("[Desktop Entry]\nType=Application\nVersion=1.0\nName=WeLink Native (HIT)\n"
-                   "Name[zh_CN]=WeLink 原生版（HIT，非官方）\n"
+        desktop = (f"[Desktop Entry]\nType=Application\nVersion=1.0\nName={title}\n"
+                   f"Name[zh_CN]={title_zh}\n"
                    "Comment=First-party native port; verifies lawful upstream inputs at first launch\n"
                    f"Exec=/{APPROOT}/files/bin/launch %u\nTryExec=/{APPROOT}/files/bin/launch\n"
                    f"Icon={PACKAGE}\nTerminal=false\nCategories=Network;InstantMessaging;\n"
-                   "StartupWMClass=HIT APP\nMimeType=x-scheme-handler/hwwelink;x-scheme-handler/hwwemeeting;x-scheme-handler/cloudlink;\n")
+                   f"StartupWMClass={product['vendorProduct']}\nMimeType=x-scheme-handler/hwwelink;x-scheme-handler/hwwemeeting;x-scheme-handler/cloudlink;\n")
         desktop_path = APPROOT / "entries/applications" / (PACKAGE + ".desktop")
         icon_path = APPROOT / "entries/icons/hicolor/scalable/apps" / (PACKAGE + ".svg")
         put(tree, desktop_path, desktop)
         put(tree, icon_path, ICON)
         link(tree, "usr/share/applications/" + PACKAGE + ".desktop", "/" + str(desktop_path))
         link(tree, "usr/share/icons/hicolor/scalable/apps/" + PACKAGE + ".svg", "/" + str(icon_path))
-        link(tree, "usr/bin/welink-native", "/" + str(APPROOT / "files/bin/launch"))
-        link(tree, "usr/bin/welink-native-setup", "/" + str(APPROOT / "files/bin/setup"))
+        link(tree, "usr/bin/" + command, "/" + str(APPROOT / "files/bin/launch"))
+        link(tree, "usr/bin/" + command + "-setup", "/" + str(APPROOT / "files/bin/setup"))
         documentation = Path("usr/share/doc") / PACKAGE
         for source, target in (("LICENSE", "LICENSE.MPL-2.0"), ("PUBLICATION_SCOPE.md", "PUBLICATION_SCOPE.md")):
             path = tree / documentation / target
@@ -111,24 +120,24 @@ def build(args):
             "Comment: No complete proprietary client, provider bundle, model or user data is shipped.\n"
             " Upstream resources are acquired only after explicit user consent and hash verification.\n"))
         put(tree, documentation / "README.Debian", (
-            "Launch WeLink Native from the application menu or run welink-native.\n"
+            f"Launch {title} from the application menu or run {command}.\n"
             "First launch asks authorization before fetching exact upstream inputs; no compilation is performed.\n"
             "The package manages bootstrap/public components; signed native updates manage private user images.\n"
             "Do not run the app as root. No profile/default associations are changed by dpkg scripts.\n"
             "Existing running sessions are never terminated by installation.\n"
             "Removing/purging this package retains user profiles, backups and user-installed native images.\n"
             "Use the native application's normal settings to manage desktop and autostart integration.\n"
-            "Offline setup: welink-native-setup --accept-vendor-terms --vendor-installer FILE\n"
+            f"Offline setup: {command}-setup --accept-vendor-terms --vendor-installer FILE\n"
             "  --hrtc-bundle FILE --background-archive FILE --background-license FILE\n"))
         size = sum(p.stat().st_size for p in tree.rglob("*") if p.is_file() and not p.is_symlink())
         control = (f"Package: {PACKAGE}\nVersion: {version}\nArchitecture: amd64\n"
                    "Section: contrib/net\nPriority: optional\n"
                    "Maintainer: WeLink Native contributors <jiwangyihao@users.noreply.github.com>\n"
                    "Homepage: https://github.com/jiwangyihao/welink-native-linux\n"
-                   f"Installed-Size: {(size + 1023) // 1024}\nDepends: {DEPENDENCIES}\n"
+                   f"Installed-Size: {(size + 1023) // 1024}\nDepends: {DEPENDENCIES}, {extractor}\n"
                    "Description: Unofficial native Linux WeLink interoperability bootstrap\n"
                    " Precompiled native implementation and verified first-user installation for\n"
-                   " the pinned HIT frontend. Proprietary inputs are not bundled. First launch\n"
+                   f" the pinned {product['vendorProduct']} frontend. Proprietary inputs are not bundled. First launch\n"
                    " requires authorization and network access or exact lawful offline inputs.\n"
                    " User images and profiles remain private; Wine is not used.\n")
         put(tree, "DEBIAN/control", control)
@@ -152,6 +161,7 @@ def build(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=Path, required=True, help="finalized native image")
+    parser.add_argument("--product", choices=tuple(seed.PRODUCTS), help="Require this product; otherwise derive from the image/vendor identity")
     parser.add_argument("--inputs", type=Path, required=True, help="verified full-build image-inputs directory")
     parser.add_argument("--source-commit", required=True)
     parser.add_argument("--output", type=Path, required=True)

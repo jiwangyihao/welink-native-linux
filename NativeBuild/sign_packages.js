@@ -8,9 +8,10 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { execFileSync } = require('child_process');
+const { parseVersion } = require('../NativeIntegration/native_product');
 
-const usage = 'Usage: node NativeBuild/sign_packages.js --version r45.N --source-commit COMMIT --deb PATH --apm PATH --private-key PRIVATE_PEM --public-key NativeIntegration/update_public_key.pem --output OUT';
-const allowed = ['--version', '--source-commit', '--deb', '--apm', '--private-key', '--public-key', '--output'];
+const usage = 'Usage: node NativeBuild/sign_packages.js --version r45.N|r46.N [--product hit|welink] --source-commit COMMIT --deb PATH --apm PATH --private-key PRIVATE_PEM --public-key NativeIntegration/update_public_key.pem --output OUT';
+const allowed = ['--version', '--source-commit', '--deb', '--apm', '--private-key', '--public-key', '--output', '--product'];
 const args = process.argv.slice(2), values = new Map();
 for (let index = 0; index < args.length; index += 2) {
   const name = args[index], value = args[index + 1];
@@ -22,11 +23,12 @@ function required(name) {
   if (!values.has(name)) throw new Error('Missing ' + name + '\n' + usage);
   return values.get(name);
 }
-for (const name of allowed) required(name);
+for (const name of allowed.filter(name => name !== '--product')) required(name);
 const version = required('--version');
-const releaseRevision = Number(version.slice(4));
-if (!Number.isSafeInteger(releaseRevision) || releaseRevision < 0 || version !== 'r45.' + releaseRevision)
-  throw new Error('Supply a canonical r45.N native release with an exact integer revision');
+const parsed = parseVersion(version);
+if (!parsed || values.has('--product') && values.get('--product') !== parsed.product.id)
+  throw new Error('Supply a canonical native release matching the selected product');
+const product = parsed.product;
 const sourceCommit = required('--source-commit');
 if (sourceCommit.length !== 40 || !/^[a-f0-9]{40}$/.test(sourceCommit)) throw new Error('Supply the exact committed source SHA');
 const privateKey = crypto.createPrivateKey(fs.readFileSync(required('--private-key')));
@@ -40,7 +42,7 @@ if (!fs.statSync(output).isDirectory()) throw new Error('Output must be an exist
 const buffer = Buffer.allocUnsafe(1024 * 1024);
 function packageAsset(input, kind) {
   const filename = path.resolve(input);
-  const packageName = 'cn.edu.hit.welink.native' + (kind === 'apm' ? '.apm' : '');
+  const packageName = product.packageName + (kind === 'apm' ? '.apm' : '');
   const packageVersion = version.slice(1) + '-1' + (kind === 'apm' ? '-apm' : '');
   const asset = packageName + '_' + packageVersion + '_amd64.deb';
   if (path.basename(filename) !== asset) throw new Error('Package asset must be named ' + asset);
@@ -53,6 +55,50 @@ function packageAsset(input, kind) {
   ], { encoding: 'utf8', maxBuffer: 65536 });
   if (metadata !== packageName + '\n' + packageVersion + '\namd64\n')
     throw new Error('Package control metadata does not match the release name/version/amd64 architecture: ' + filename);
+  // Bind the signed outer package to its actual inner recipe, not just control
+  // fields or an asset filename. Stream the archive without executing scripts.
+  const recipeRoot = (kind === 'apm' ? 'var/lib/apm/' + packageName + '/files/core/' : '') +
+    'opt/apps/' + product.packageName + '/files/';
+  execFileSync('python3', ['-I', '-c', String.raw`
+import hashlib, json, subprocess, sys, tarfile
+filename, root, build, version, product, commit, lock, lock_hash, catalog_root = sys.argv[1:]
+sys.dont_write_bytecode = True
+sys.path.insert(0, catalog_root)
+from native_product import parse_metadata
+names = {root + 'seed.json', root + 'payload/resources/app/native/build.json', root + 'tools/' + lock}
+found = {}
+with subprocess.Popen(['dpkg-deb', '--fsys-tarfile', filename], stdout=subprocess.PIPE) as process:
+    with tarfile.open(fileobj=process.stdout, mode='r|') as archive:
+        for item in archive:
+            name = item.name.removeprefix('./')
+            if name in names:
+                if name in found or not item.isfile() or not 0 < item.size <= 16 * 1024 * 1024:
+                    raise ValueError('Invalid package identity record')
+                found[name] = archive.extractfile(item).read()
+    process.stdout.close()
+    if process.wait() != 0:
+        raise ValueError('Cannot read package recipe')
+if set(found) != names:
+    raise ValueError('Missing package recipe/build identity')
+if hashlib.sha256(found[root + 'tools/' + lock]).hexdigest() != lock_hash:
+    raise ValueError('Package acquisition lock does not match the published product input lock')
+seed = json.loads(found[root + 'seed.json'])
+data = found[root + 'payload/resources/app/native/build.json']
+identity = json.loads(data)
+vendor = json.loads(found[root + 'tools/' + lock])['vendor']
+parsed = parse_metadata(identity, {'productName': vendor['product'], 'version': vendor['packageVersion']})
+if parsed['product']['id'] != product:
+    raise ValueError('Package metadata belongs to another product')
+if (seed.get('format') != 1 or seed.get('build') != build or seed.get('version') != version or
+        seed.get('product', product) != product or seed.get('sourceCommit') != commit or identity.get('build') != build):
+    raise ValueError('Package seed does not match its release/product/source identity')
+record = seed['files']['resources/app/native/build.json']
+if record.get('source') != 'payload' or record.get('size') != len(data) or record.get('sha256') != hashlib.sha256(data).hexdigest():
+    raise ValueError('Package build identity differs from its seed digest')
+`, filename, recipeRoot, product.buildPrefix + '-' + version, version, product.id, sourceCommit,
+    product.inputLock, crypto.createHash('sha256').update(fs.readFileSync(path.join(__dirname, product.inputLock))).digest('hex'),
+    path.resolve(__dirname, '../NativeIntegration')],
+  { maxBuffer: 65536 });
   const hash = crypto.createHash('sha256');
   let size = 0;
   const fd = fs.openSync(filename, 'r');

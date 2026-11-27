@@ -12,6 +12,7 @@ import tempfile
 import urllib.error
 
 from acquire import digest, download, extract, verify
+from extract_asar import extract_asar
 
 
 ROOT = Path(__file__).resolve().parent
@@ -76,17 +77,94 @@ def regular_tree(root):
             raise RuntimeError(f"Unexpected linked or special input: {path}")
 
 
-def prepare_vendor(archive, record, output, innoextract):
+def vendor_extractor(record):
+    if record["format"] == "inno-setup":
+        tool = shutil.which("innoextract")
+        if not tool:
+            raise RuntimeError("Install innoextract (1.9 or newer) using your trusted OS package manager")
+        return tool
+    if record["format"] == "pe-7z-asar":
+        tool = shutil.which("7zz") or shutil.which("7z")
+        if not tool:
+            raise RuntimeError("Install 7zip (7zz or 7z with PE/7z support) using your trusted OS package manager")
+        return tool
+    raise ValueError(f"Unsupported vendor installer format: {record['format']}")
+
+
+def extract_locked_member(tool, archive, record, output, archive_type):
+    # Stream exactly one member to our own regular file, never let 7-Zip create
+    # paths/links from an archive. Missing/duplicate members fail the size/hash
+    # check even if the extractor itself returns success. -spd disables globs.
+    member = relative_name(record["path"]).as_posix()
+    with output.open("xb") as target:
+        subprocess.run([tool, "e", "-so", "-bd", "-y", "-spd", "-t" + archive_type,
+                        "--", str(archive.absolute()), member], stdin=subprocess.DEVNULL,
+                       stdout=target, check=True)
+    check_record(output, record)
+
+
+def extract_module_config(source, record, output):
+    size, segments = record["size"], record["segments"]
+    if type(size) is not int or not 0 < size <= 4 * 1024 * 1024 or not isinstance(segments, list) or not 0 < len(segments) <= 1024:
+        raise ValueError("Invalid bounded module-configuration layout")
+    source_size = source.stat().st_size
+    previous_end = total = 0
+    with source.open("rb") as stream, output.open("xb") as target:
+        for segment in segments:
+            offset, length = segment["offset"], segment["size"]
+            if (type(offset) is not int or type(length) is not int or offset < previous_end or
+                    length <= 0 or length > size - total or offset > source_size - length):
+                raise ValueError("Module-configuration range escapes its pinned source")
+            stream.seek(offset)
+            data = stream.read(length)
+            if len(data) != length:
+                raise ValueError("Truncated original module-configuration segment")
+            target.write(data)
+            total += length
+            previous_end = offset + length
+    if total != size:
+        raise ValueError("Module-configuration ranges do not cover the declared result")
+    check_record(output, record)
+    config = json.loads(output.read_text(encoding="utf-8"))
+    if not isinstance(config, dict) or not isinstance(config.get("views"), list) or not config["views"]:
+        raise ValueError("Original module configuration has no view registry")
+
+
+def prepare_vendor(archive, record, output, extractor):
     # The whole immutable installer, not a few override hashes, is the trust root.
     check_record(archive, record)
-    with tempfile.TemporaryDirectory(dir=output.parent, prefix=".inno-") as temporary:
+    with tempfile.TemporaryDirectory(dir=output.parent, prefix=".vendor-") as temporary:
         root = Path(temporary)
-        app_path = relative_name(record["appPath"])
-        subprocess.run([innoextract, "--extract", "--silent", "--include", app_path.as_posix(),
-                        "--output-dir", str(root), str(archive)], check=True)
-        app = root / app_path
-        if not app.is_dir() or app.is_symlink():
-            raise RuntimeError(f"Pinned installer does not contain {app_path}")
+        if record["format"] == "inno-setup":
+            app_path = relative_name(record["appPath"])
+            subprocess.run([extractor, "--extract", "--silent", "--include", app_path.as_posix(),
+                            "--output-dir", str(root), str(archive)], check=True)
+            app = root / app_path
+            if not app.is_dir() or app.is_symlink():
+                raise RuntimeError(f"Pinned installer does not contain {app_path}")
+        elif record["format"] == "pe-7z-asar":
+            payload = root / "frontend.7z"
+            asar = root / "app.asar"
+            extract_locked_member(extractor, archive, record["resource"], payload, "PE")
+            extract_locked_member(extractor, payload, record["app"], asar, "7z")
+            app = root / "app"
+            extract_asar(asar, app)
+            # The ordinary installer keeps this required native configuration
+            # outside ASAR; materialize it at the native image's existing path.
+            routes = record["offlineRoutes"]
+            route_payload = root / "conference.7z"
+            extract_locked_member(extractor, archive, routes["resource"], route_payload, "PE")
+            route_target = app / "plugin/conference/HwmSdk/offlineJoinIp.json"
+            route_target.parent.mkdir(parents=True, exist_ok=True)
+            extract_locked_member(extractor, route_payload, routes["config"], route_target, "7z")
+            modules = record["moduleConfig"]
+            module_payload = root / "modules.7z"
+            module_library = root / "wk_security.dll"
+            extract_locked_member(extractor, archive, modules["resource"], module_payload, "PE")
+            extract_locked_member(extractor, module_payload, modules["library"], module_library, "7z")
+            extract_module_config(module_library, modules["data"], app / "pedestal/config.json")
+        else:
+            raise ValueError(f"Unsupported vendor installer format: {record['format']}")
         regular_tree(root)
         for name in ("main.js", "main.jsc", "package.json"):
             if not (app / name).is_file():
@@ -100,13 +178,12 @@ def prepare_vendor(archive, record, output, innoextract):
 def prepare_image_inputs(args):
     if not args.accept_vendor_terms:
         raise RuntimeError("Read docs/BUILD.md and the publisher's terms, then pass --accept-vendor-terms "
-                           "only if authorized to obtain and use the HIT application and Huawei provider input")
-    innoextract = shutil.which("innoextract")
-    if not innoextract:
-        raise RuntimeError("Install innoextract (1.9 or newer) using your trusted OS package manager")
-    lock = json.loads(INPUT_LOCK.read_text(encoding="utf-8"))
+                           "only if authorized to obtain and use the selected vendor application and Huawei provider input")
+    lock_bytes = args.input_lock.read_bytes()
+    lock = json.loads(lock_bytes)
     if lock.get("formatVersion") != 1:
         raise ValueError("Unsupported image input lock")
+    extractor = vendor_extractor(lock["vendor"])
     output = args.output.absolute()
     if output.exists() or output.is_symlink():
         raise RuntimeError(f"Use a new image-input directory; extracted inputs are never reused: {output}")
@@ -114,6 +191,7 @@ def prepare_image_inputs(args):
     vendor = acquire_record(lock["vendor"], args.cache, args.vendor_installer, "--vendor-installer")
     hrtc = acquire_record(lock["hrtc"], args.cache, args.hrtc_bundle, "--hrtc-bundle")
     background_record = lock["background"]
+    background_root = relative_name(background_record["root"]).as_posix()
     background = acquire_record(background_record, args.cache, args.background_archive, "--background-archive")
     license_path = acquire_record(background_record["license"], args.cache,
                                   args.background_license, "--background-license")
@@ -122,12 +200,12 @@ def prepare_image_inputs(args):
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".image-inputs-") as temporary:
         staging = Path(temporary) / "inputs"
         staging.mkdir(mode=0o700)
-        prepare_vendor(vendor, lock["vendor"], staging / "vendor-app", innoextract)
+        prepare_vendor(vendor, lock["vendor"], staging / "vendor-app", extractor)
         providers = staging / "providers"
         providers.mkdir()
         shutil.copyfile(hrtc, providers / lock["hrtc"]["archive"])
         model_root = providers / "custom-background"
-        extract(background, model_root, background_record["root"])
+        extract(background, model_root, background_root)
         regular_tree(model_root)
         package = json.loads((model_root / "package.json").read_text(encoding="utf-8"))
         if (package.get("name"), package.get("version"), package.get("license")) != (
@@ -139,7 +217,7 @@ def prepare_image_inputs(args):
             verify(model_root / "LICENSE", background_record["license"]["sha256"])
         shutil.copyfile(license_path, model_root / "LICENSE")
         shutil.copyfile(model_manifest, model_root / "integrity.json")
-        shutil.copyfile(INPUT_LOCK, staging / "image-inputs.lock.json")
+        (staging / "image-inputs.lock.json").write_bytes(lock_bytes)
         if output.exists() or output.is_symlink():
             raise RuntimeError(f"Input output appeared during acquisition: {output}")
         staging.rename(output)
@@ -181,8 +259,10 @@ def prepare_binary_runtime(cache, output, local=None, lock_path=RUNTIME_LOCK):
 
 
 def add_input_arguments(parser):
+    parser.add_argument("--input-lock", type=Path, default=INPUT_LOCK,
+                        help="explicit image input lock (default: the existing HIT lock)")
     parser.add_argument("--accept-vendor-terms", action="store_true",
-                        help="confirm your authorization under the HIT/Huawei terms; not a redistribution grant")
+                        help="confirm authorization under the selected vendor/Huawei terms; not a redistribution grant")
     parser.add_argument("--vendor-installer", type=Path, help="lawfully obtained exact original installer (hash checked)")
     parser.add_argument("--hrtc-bundle", type=Path, help="authorized exact HRTC chunk (hash checked)")
     parser.add_argument("--background-archive", type=Path, help="exact upstream MediaPipe npm archive (hash checked)")

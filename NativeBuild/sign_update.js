@@ -6,18 +6,20 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { verifyManifest, revision } = require('../NativeIntegration/update_manifest');
+const { verifyManifest } = require('../NativeIntegration/update_manifest');
+const { parseVersion, parseBuild } = require('../NativeIntegration/native_product');
 const args = process.argv.slice(2), values = new Map(), installers = [];
 for (let index = 0; index < args.length; index += 2) {
   const name = args[index], value = args[index + 1];
   if (!value || !['--version', '--source-commit', '--private-key', '--public-key', '--output', '--integration', '--installer', '--notes'].includes(name))
-    throw new Error('Usage: node NativeBuild/sign_update.js --version r45.N --source-commit COMMIT --private-key PRIVATE_PEM --public-key NativeIntegration/update_public_key.pem --output OUT --integration OUT/install_desktop.py --installer OUT/install-r45.N-from-r45.M.py [--installer ...] [--notes FILE]');
+    throw new Error('Usage: node NativeBuild/sign_update.js --version r45.N|r46.N --source-commit COMMIT --private-key PRIVATE_PEM --public-key NativeIntegration/update_public_key.pem --output OUT --integration OUT/install_desktop.py [--installer OUT/install-VERSION-from-BASE.py ...] [--notes FILE]');
   if (name === '--installer') installers.push(value);
   else { if (values.has(name)) throw new Error('Duplicate option: ' + name); values.set(name, value); }
 }
 function required(name) { if (!values.has(name)) throw new Error('Missing ' + name); return values.get(name); }
 const version = required('--version');
-if (revision(version) === null || !installers.length) throw new Error('A valid native release and at least one generated installer are required');
+const target = parseVersion(version);
+if (!target) throw new Error('A valid native release identity is required');
 const sourceCommit = required('--source-commit');
 if (!/^[a-f0-9]{40}$/.test(sourceCommit)) throw new Error('Supply the exact committed source SHA');
 const privateKey = crypto.createPrivateKey(fs.readFileSync(required('--private-key')));
@@ -42,16 +44,20 @@ const entries = installers.map(filename => {
   const match = /^# native-update: (.+)$/m.exec(header.subarray(0, length).toString('utf8'));
   if (!match) throw new Error('Installer lacks generated identity header: ' + filename);
   const identity = JSON.parse(match[1]);
-  if (identity.build !== 'hit-native-linux-ia32-' + version || identity.desktopInstallerSha256 !== integration.sha256)
+  const baseline = parseBuild(identity.baseBuild);
+  if (!baseline || baseline.product !== target.product || baseline.revision >= target.revision ||
+      identity.build !== target.product.buildPrefix + '-' + version || identity.desktopInstallerSha256 !== integration.sha256)
     throw new Error('Generated installer targets another image/integration asset');
   return { base: identity.baseBuild, baseCheckerSha256: identity.baseCheckerSha256, ...descriptor };
 }).sort((a, b) => a.base.localeCompare(b.base));
-const manifest = { format: 1, version, build: 'hit-native-linux-ia32-' + version, sourceCommit,
+const manifest = { format: 1, version, build: target.product.buildPrefix + '-' + version, sourceCommit,
   name: 'Native Linux ' + version, notes: values.has('--notes') ? fs.readFileSync(values.get('--notes'), 'utf8') : '', installers: entries, integration };
 const bytes = Buffer.from(JSON.stringify(manifest, null, 2) + '\n');
 const signature = Buffer.from(crypto.sign(null, bytes, privateKey).toString('base64') + '\n');
 for (const item of entries) verifyManifest(bytes, signature, publicKeyBytes, { version,
-  current: { build: item.base, version: item.base.replace('hit-native-linux-ia32-', '') }, checkerSha256: item.baseCheckerSha256 });
+  current: { build: item.base, version: parseBuild(item.base).version }, checkerSha256: item.baseCheckerSha256 });
+if (!entries.length) verifyManifest(bytes, signature, publicKeyBytes, { version,
+  current: { build: manifest.build, version }, allowCurrent: true });
 const output = required('--output');
 fs.writeFileSync(path.join(output, 'native-update.json'), bytes, { flag: 'wx', mode: 0o644 });
 fs.writeFileSync(path.join(output, 'native-update.sig'), signature, { flag: 'wx', mode: 0o644 });

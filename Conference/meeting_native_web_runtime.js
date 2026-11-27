@@ -47,6 +47,238 @@
   let watermark, uiPolicy, policyFailure = null, lastPolicyError = null;
   let pendingJoinCompletion = null, lifecycle = null;
   let appSharePermission = false, appShareGrantSession = null, appShareConfigured = false;
+  // Ordinary WeLink's feature 13 disconnects the audio session, not merely the
+  // microphone. HRTC mode 2 permits explicit receive subscriptions; mode 3 is
+  // its automatic top-three audio mode. Keep video and the room connected.
+  let audioDisconnected = false;
+  let audioIntent = 0;
+  const audioClients = new Map();
+  const audioStreams = new Map();
+
+  function audioError() {
+    return Object.assign(new Error('Connect conference audio before opening a microphone or sharing sound'),
+      { code: 'AUDIO_DISCONNECTED' });
+  }
+
+  function guardAudioStream(stream, audioRequested) {
+    if (!stream || audioStreams.has(stream)) return stream;
+    const originals = {};
+    for (const name of ['addAudioTrackCapture', 'unmuteAudio', 'initialize']) {
+      requireFunction(stream, name);
+      const original = stream[name];
+      originals[name] = original;
+      stream[name] = function (...args) {
+        if (disposed) fail('DISPOSED', 'The audio capture owner was disposed');
+        if (audioDisconnected && (name !== 'initialize' || audioRequested)) throw audioError();
+        const intent = audioIntent;
+        const operation = original.apply(this, args);
+        if (name === 'unmuteAudio') return operation;
+        return Promise.resolve(operation).then(async result => {
+          // A permission prompt opened before disconnect may resolve later.
+          // Retire its actual track rather than publishing or retaining it.
+          const track = stream.getAudioTrack();
+          if (disposed || intent !== audioIntent || audioDisconnected && (audioRequested || name === 'addAudioTrackCapture' || track?.readyState === 'live')) {
+            if (track) { track.stop(); await stream.removeTrack(track); }
+            if (disposed) fail('DISPOSED', 'The audio capture owner was disposed');
+            throw audioError();
+          }
+          return result;
+        });
+      };
+    }
+    audioStreams.set(stream, originals);
+    return stream;
+  }
+
+  function guardAudioClient(client) {
+    if (!client || audioClients.has(client)) return client;
+    const entry = { originals: {}, streams: new Map(), mode: client.audioPolicy, confirmed: false };
+    for (const name of ['enableTopThreeAudioMode', 'subscribe', 'resubscribeUserAudio',
+      'switchAudioMode', 'unsubscribeAudio4SubscribeUsers', 'unsubscribe', 'muteAudio4TopThree', 'updateSubscribe'])
+      requireFunction(client, name);
+    for (const name of ['enableTopThreeAudioMode', 'subscribe', 'resubscribeUserAudio', 'switchAudioMode', 'muteAudio4TopThree', 'updateSubscribe']) {
+      const original = client[name];
+      entry.originals[name] = original;
+      client[name] = function (...args) {
+        if (name === 'updateSubscribe' && audioDisconnected) {
+          // HRTC's public subscribe/unsubscribe promises discard this result;
+          // updateSubscribe itself catches signaling failures into these arrays.
+          return Promise.resolve(original.apply(this, args)).then(receipt => {
+            if (receipt === null) return receipt; // SDK-confirmed unchanged subscription.
+            if (!receipt || !['successSubscribeInfos', 'failSubscribeInfos', 'successUnsubscribeInfos', 'failUnsubscribeInfos']
+              .every(key => Array.isArray(receipt[key])) || receipt.failSubscribeInfos.length || receipt.failUnsubscribeInfos.length)
+              fail('AUDIO_SUBSCRIPTION_FAILED', 'HRTC did not confirm every audio subscription transition');
+            return receipt;
+          });
+        }
+        if (name === 'enableTopThreeAudioMode' && args[0] === true) {
+          entry.mode = 3;
+          // The real SDK returns false and retains its initial explicit mode.
+          // Do not fake a successful enable or mutate SDK state ourselves.
+          if (audioDisconnected) return original.call(this, false);
+        }
+        if (name === 'subscribe') {
+          const stream = args[0];
+          requireFunction(stream, 'getUserId');
+          requireFunction(stream, 'isAuxiliary');
+          for (const previous of entry.streams.keys())
+            if (previous !== stream && previous.getUserId() === stream.getUserId() && previous.isAuxiliary() === stream.isAuxiliary())
+              entry.streams.delete(previous);
+          entry.streams.set(stream, { audio: true, video: true, ...args[1] });
+          if (audioDisconnected) args[1] = { video: true, ...args[1], audio: false };
+        }
+        if (audioDisconnected && name === 'resubscribeUserAudio')
+          return this.unsubscribeAudio4SubscribeUsers();
+        if (audioDisconnected && (name === 'switchAudioMode' && args[0] !== 2 ||
+            name === 'muteAudio4TopThree' && args[0] !== true)) throw audioError();
+        return original.apply(this, args);
+      };
+    }
+    entry.removed = event => { if (event?.stream) entry.streams.delete(event.stream); };
+    requireFunction(client, 'on');
+    client.on('stream-removed', entry.removed);
+    audioClients.set(client, entry);
+    return client;
+  }
+
+  function audioConnectionState() {
+    const media = rtc(), clients = [media.rtcClient, media.interpretationRtcClient].filter(Boolean);
+    const sendStopped = [media.localStream, media.lanLocalStream, media.localAuxStream].filter(Boolean)
+      .every(stream => stream.getAudioTrack()?.readyState !== 'live');
+    const receiveStopped = clients.every(client => {
+      const entry = audioClients.get(client);
+      return entry?.confirmed === true && client.audioPolicy === 2 &&
+        client.audioStreams4TopN.getAudioStreams().length === 0 &&
+        Array.from(entry.streams.keys()).every(stream => !live(stream?.getAudioTrack?.()));
+    });
+    const confirmed = !audioDisconnected || sendStopped && receiveStopped;
+    return { connected: confirmed ? !audioDisconnected : null, disconnected: confirmed && audioDisconnected,
+      requestedDisconnected: audioDisconnected, sendStopped, receiveStopped: audioDisconnected && receiveStopped,
+      scope: 'local-hrtc-audio-session', serverPermissionGranted: false, osPermissionGranted: false };
+  }
+
+  function requireAudioMembership(current, expected) {
+    if (expected.sessionKey !== undefined && (!current.joined || expected.sessionKey !== current.sessionKey) ||
+        expected.conferenceId !== undefined && String(expected.conferenceId) !== String(current.conferenceId) ||
+        expected.participantId !== undefined && String(expected.participantId) !== String(current.participantId))
+      fail('CONFERENCE_CHANGED', 'The audio choice belongs to another meeting membership');
+  }
+
+  function beginAudioDisconnect(expected) {
+    const current = snapshot();
+    requireAudioMembership(current, expected);
+    audioDisconnected = true;
+    ++audioIntent;
+    moderation?.revoke();
+    for (const stream of audioStreams.keys()) stream.getAudioTrack()?.stop();
+    const media = rtc();
+    for (const client of [media.rtcClient, media.interpretationRtcClient].filter(Boolean)) {
+      const entry = audioClients.get(client);
+      if (entry) for (const stream of entry.streams.keys()) stream.muteAudio();
+      for (const incoming of client.audioStreams4TopN.getAudioStreams())
+        for (const track of incoming.audioMediaStream?.getAudioTracks() || []) track.enabled = false;
+    }
+    if (pendingScreen?.audio) { ++screenCancellationEpoch; pendingScreen.cancel(); }
+    // The SDK mixes shared sound into the main audio sender. Retire sound
+    // sharing with its existing real capture/unpublish path, not a fake mute.
+    for (const request of managedAux.values()) if (request.audio && request.capture) capture.stop(request.capture);
+  }
+
+  async function setAudioConnected(connected, expected = {}) {
+    if (typeof connected !== 'boolean') fail('INVALID_ARGUMENT', 'connected must be boolean');
+    const current = snapshot();
+    requireAudioMembership(current, expected);
+    if (!current.joined) {
+      if (pendingJoinCompletion) fail('CONFERENCE_BUSY', 'An audio choice cannot replace a pending join');
+      if (!connected) beginAudioDisconnect(expected);
+      audioDisconnected = !connected;
+      return { ...audioConnectionState(), configured: true, active: false, preferenceOnly: true };
+    }
+    const media = rtc(), client = media.rtcClient, session = current.sessionKey;
+    const check = () => {
+      if (disposed || rtc().rtcClient !== client || sharingContext().sessionKey !== session || !snapshot().joined)
+        fail('CONFERENCE_CHANGED', 'The audio operation belongs to a retired meeting');
+    };
+    const clients = [client, media.interpretationRtcClient].filter(Boolean);
+    clients.forEach(guardAudioClient);
+    if (!connected) {
+      beginAudioDisconnect(expected);
+      for (const [aux, request] of managedAux) if (request.audio) { await stopManagedAux(aux); check(); }
+      const locals = [media.localStream, media.lanLocalStream, media.localAuxStream].filter(Boolean);
+      const removed = locals.map(stream => ({ stream, track: stream.getAudioTrack() })).filter(item => item.track);
+      // Stop actual capture immediately; SDK removeTrack subsequently signals
+      // removal and republishes the remaining video tracks without audio.
+      for (const { track } of removed) track.stop();
+      for (const remote of clients) {
+        const entry = audioClients.get(remote);
+        entry.confirmed = false;
+        for (const stream of entry.streams.keys()) stream.muteAudio();
+        await entry.originals.muteAudio4TopThree.call(remote, true);
+        check();
+      }
+      await setMedia('audio', false);
+      check();
+      for (const { stream, track } of removed) {
+        requireFunction(stream, 'removeTrack');
+        await stream.removeTrack(track);
+        check();
+      }
+      for (const remote of clients) {
+        const entry = audioClients.get(remote);
+        // switchAudioMode catches SDK errors. Its returned previous mode on
+        // failure is not accepted as a transition receipt.
+        if (await entry.originals.switchAudioMode.call(remote, 2) !== 2)
+          fail('AUDIO_DISCONNECT_UNCONFIRMED', 'HRTC did not confirm explicit audio subscription mode');
+        await remote.unsubscribeAudio4SubscribeUsers();
+        for (const stream of entry.streams.keys()) await remote.unsubscribe(stream, { audio: true, video: false });
+        check();
+        entry.confirmed = true;
+      }
+      const result = audioConnectionState();
+      if (!result.sendStopped || !result.receiveStopped)
+        fail('AUDIO_DISCONNECT_UNCONFIRMED', 'Capture or receive subscriptions remain active');
+    } else {
+      try {
+        for (const remote of clients) {
+          const entry = audioClients.get(remote);
+          if (await entry.originals.switchAudioMode.call(remote, entry.mode) !== entry.mode)
+            fail('AUDIO_RECONNECT_UNCONFIRMED', 'HRTC did not confirm the receive audio mode');
+          check();
+          for (const [stream, requested] of entry.streams) if (requested.audio) {
+            await entry.originals.subscribe.call(remote, stream, requested);
+            check();
+            if (stream.getAudioTrack()?.readyState === 'live') stream.unmuteAudio();
+          }
+          entry.confirmed = false;
+        }
+        // Reconnection never grants microphone permission or revives capture.
+        // An explicit unmute still traverses the real CMS/OS permission checks.
+        audioDisconnected = false;
+      } catch (error) {
+        try { await setAudioConnected(false); }
+        catch (cleanupError) { policyViolation('audio-connection', cleanupError); }
+        throw error;
+      }
+    }
+    pulse();
+    return { ...audioConnectionState(), configured: true, active: true, sessionKey: session,
+      microphoneEnabled: snapshot().audioEnabled, source: 'hrtc-publish-and-subscription-receipts' };
+  }
+
+  async function confirmInitialAudio() {
+    if (!audioDisconnected) return;
+    const media = rtc();
+    for (const client of [media.rtcClient, media.interpretationRtcClient].filter(Boolean)) {
+      guardAudioClient(client);
+      const entry = audioClients.get(client);
+      if (client.audioPolicy !== 2) fail('AUDIO_DISCONNECT_UNCONFIRMED', 'No-audio joining selected automatic receive audio');
+      await client.unsubscribeAudio4SubscribeUsers();
+      entry.confirmed = true;
+    }
+    const actual = audioConnectionState();
+    if (!actual.sendStopped || !actual.receiveStopped)
+      fail('AUDIO_DISCONNECT_UNCONFIRMED', 'No-audio joining opened capture or receive audio');
+  }
   const sessionInstance = Array.from(crypto.getRandomValues(new Uint32Array(4)), value => value.toString(16).padStart(8, '0')).join('');
   const unknownTenantRelation = Object.freeze({ known: false, isOtherCorpConf: null,
     reason: 'NO_VERIFIED_WEB_TENANT_RELATION_FIELD' });
@@ -344,15 +576,20 @@
           fail('APP_SCREEN_SHARE_DENIED', 'The application has not granted capture for this session');
         ensurePolicies();
       }
+      if (audioDisconnected && (config?.screenAudio || config?.audioSource)) throw audioError();
+      if (audioDisconnected && config?.audio && !config?.video) throw audioError();
       const request = config && config.screen && pendingScreen;
       if (!request) {
-        const stream = sdk.createStream.apply(sdk, arguments);
+        const stream = audioDisconnected && config?.audio ? sdk.createStream({ ...config, audio: false }) :
+          sdk.createStream.apply(sdk, arguments);
+        guardAudioStream(stream, !audioDisconnected && !!(config?.audio || config?.audioSource || config?.screenAudio));
         if (config?.screen) return invitedShareGuard ? invitedShareGuard.guardStream(stream, rtc().rtcClient) : stream;
         if (moderation) moderation.guardStream(stream);
         customBackground?.guardStream(stream);
         return voiceMedia ? voiceMedia.guardStream(stream) : stream;
       }
       if (request.aux) fail('SCREEN_CAPTURE_IN_PROGRESS', 'A screen stream is already being initialized');
+      if (audioDisconnected && request.audio) throw audioError();
       const stream = sdk.createStream(request.audio ? { ...config, screenAudio: true } : config);
       request.aux = stream;
       managedAux.set(stream, request);
@@ -383,7 +620,14 @@
     }
     // Vendor sagas select rtc.HRTC for stream creation. Shadow only the factory
     // on that binding; the SDK module can be frozen by the vendor store.
-    captureSdk = Object.create(sdk, { createStream: { value: createStream, enumerable: true } });
+    captureSdk = Object.create(sdk, {
+      createStream: { value: createStream, enumerable: true },
+      createClient: { value: function (...args) {
+        const client = guardAudioClient(sdk.createClient.apply(sdk, args));
+        observeClient(client);
+        return client;
+      }, enumerable: true }
+    });
     vendor.store.dispatch(vendor.actions.setHrtc(captureSdk));
   }
 
@@ -766,6 +1010,7 @@
       roomJoined: !!mmr.isJoinRoom,
       sessionKey: session.sessionKey,
       role,
+      audioConnection: audioConnectionState(),
       policies: policyState(),
       conferenceId: info.conferenceID || '',
       displayConferenceId: vendor.common.getConfDisplayId(info.displayConferenceID, info.conferenceID) || '',
@@ -1085,6 +1330,8 @@
       return;
     }
     observeClient(rtc().rtcClient);
+    uiPolicy?.refresh?.();
+    if (rtc().interpretationRtcClient) observeClient(rtc().interpretationRtcClient);
     for (const listener of captureListeners) listener();
     for (const listener of recordingListeners) listener();
     syncRecordingTip();
@@ -1099,6 +1346,7 @@
   }
   function observeClient(client) {
     if (!client || observedClients.has(client)) return;
+    guardAudioClient(client);
     const originals = {};
     for (const name of ['join', 'leave', 'publish', 'unpublish']) {
       requireFunction(client, name);
@@ -1110,6 +1358,7 @@
         let operation;
         try {
           if (name === 'publish') {
+            if (audioDisconnected && args[0]?.getAudioTrack?.()?.readyState === 'live') throw audioError();
             voiceMedia?.beforePublish(this, args[0]);
             assertManagedPublish(args[0]);
           }
@@ -1231,6 +1480,9 @@
     for (const name of ['checkSystemRequirements', 'getDevices', 'createClient', 'createStream', 'isScreenShareSupported']) requireFunction(sdk, name);
     if (sdk.VERSION !== SDK_VERSION)
       fail('VENDOR_ABI_MISMATCH', 'The verified Huawei media engine must be HRTC ' + SDK_VERSION);
+    if (options.audioDisconnected !== undefined && typeof options.audioDisconnected !== 'boolean')
+      fail('INVALID_ARGUMENT', 'Initial audio disconnection must be boolean');
+    audioDisconnected = options.audioDisconnected === true;
     requireFunction(window.WelinkAudioOutput, 'apply');
     if (options.sdkLog && !sdkLog) sdkLog = window.__welinkInstallSdkLog(sdk, host.writeSdkLog);
     requireFunction(vendor.selectors, 'selectInviteToJoinInfo');
@@ -1249,7 +1501,13 @@
     uiPolicy = window.__welinkCreateNativeUiCustomization({
       vendor, loadModule: load, getSession: () => sharingContext(),
       emit: (event, data) => host.emit(event, data),
-      onViolation: error => policyViolation('ui', error)
+      onViolation: error => policyViolation('ui', error),
+      getAudioState: audioConnectionState,
+      setAudioConnected: async (connected, sessionKey) => {
+        const reply = await api.invoke('audio.setConnected', { connected, sessionKey });
+        if (!reply.ok) throw Object.assign(new Error(reply.error.message), { code: reply.error.code });
+        return reply.data;
+      }
     });
     host.setUiInviteHandler(data => uiPolicy.handleInvite(data));
     watermark.subscribe(() => pulse());
@@ -1649,10 +1907,11 @@
       }
       await completion;
       ensurePolicies();
+      await confirmInitialAudio();
       // Vendor DEFAULT_LOCAL_CONTROL starts every role muted/camera-off.
       // Only explicit opt-in enables real devices, through the same permission
       // and SDK-state checks as ordinary audio/video operations.
-      if (params.isopen_mic === true) await setMedia('audio', true);
+      if (params.isopen_mic === true && !audioDisconnected) await setMedia('audio', true);
       if (params.isopen_cam === true) await setMedia('video', true);
     } catch (error) { completion.cancel(error); throw error; }
     finally {
@@ -1679,11 +1938,12 @@
       await host.invokeRegistered('join-by-nonce', {
         nonce: params.nonce, confId: params.confId,
         enterCode: params.password || '', name: encodeURIComponent(params.name || ''),
-        openMic: params.openMic === true, openCamera: params.openCamera === true
+        openMic: !audioDisconnected && params.openMic === true, openCamera: params.openCamera === true
       });
-      const result = await completion;
+      await completion;
       ensurePolicies();
-      return result;
+      await confirmInitialAudio();
+      return snapshot();
     } catch (error) { completion.cancel(error); throw error; }
     finally { if (pendingJoinCompletion === completion) pendingJoinCompletion = null; }
   }
@@ -1719,6 +1979,7 @@
     const own = vendor.selectors.selectOwn(state());
     const policy = vendor.selectors.selectConfDynamicInfo(state());
     if (kind === 'audio') {
+      if (enabled && audioDisconnected) throw audioError();
       // Provider 86989 -> 491.onMuteByCMS distinguishes a host invitation from
       // forbidden self-unmute. Only the private, consent-checked CMS consumer
       // above can supply this flag; public audio/video calls cannot.
@@ -1791,6 +2052,7 @@
       if (currentOutputs.length !== outputs.length || currentOutputs.some(element => !outputs.includes(element) || element.sinkId !== params.deviceId))
         fail('AUDIO_OUTPUT_CHANGED', 'Receiving audio players changed during selection; refresh before applying again');
     } else {
+      if (params.kind === 'audioinput' && audioDisconnected) throw audioError();
       const deviceType = params.kind === 'audioinput' ? vendor.constants.MEDIA_TYPE.AUDIO : vendor.constants.MEDIA_TYPE.VIDEO;
       await run(vendor.view.switchDevice, { payload: { deviceType, device: params.deviceId } });
     }
@@ -1854,6 +2116,7 @@
     if (params.audio !== undefined && typeof params.audio !== 'boolean')
       fail('INVALID_ARGUMENT', 'Screen audio must be explicitly enabled or disabled');
     const audio = params.audio === true;
+    if (audio && audioDisconnected) throw audioError();
     if (params.audioInputId !== undefined &&
         (!audio || typeof params.audioInputId !== 'string' || !params.audioInputId ||
          params.audioInputId === 'default' || params.audioInputId === 'communications'))
@@ -2000,6 +2263,7 @@
       case 'conference.leave': return leave();
       case 'conference.end': return leave(true);
       case 'audio.setEnabled': return setMedia('audio', params.enabled);
+      case 'audio.setConnected': return setAudioConnected(params.connected, params);
       case 'video.setEnabled': return setMedia('video', params.enabled);
       case 'screen.start': return share(true, params, startEpoch);
       case 'screen.stop': return share(false);
@@ -2045,6 +2309,14 @@
           for (const [name, original] of Object.entries(originals)) client[name] = original;
         }
         for (const check of Array.from(waiters)) check();
+        for (const [client, entry] of audioClients) {
+          client.off('stream-removed', entry.removed);
+          for (const [name, original] of Object.entries(entry.originals)) client[name] = original;
+        }
+        for (const [stream, originals] of audioStreams)
+          for (const [name, original] of Object.entries(originals)) stream[name] = original;
+        audioClients.clear();
+        audioStreams.clear();
         observedClients.clear();
         return { disposed: true };
       }
@@ -2061,6 +2333,10 @@
     }));
   }
   const api = Object.freeze({ invoke(operation, params = {}) {
+    if (operation === 'audio.setConnected' && params.connected === false && initialized && !disposed) {
+      try { beginAudioDisconnect(params); }
+      catch (error) { return rpcResult(Promise.reject(error)); }
+    }
     if (operation.startsWith('render.surface.'))
       return rpcResult(Promise.resolve().then(() => perform(operation, params)));
     if (['background.state', 'background.configure', 'background.clear'].includes(operation))

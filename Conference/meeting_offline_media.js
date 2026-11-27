@@ -162,6 +162,11 @@
         microphoneId: session.devices.microphoneId, cameraId: session.devices.cameraId,
         speakerId: session.devices.speakerId, microphoneLocked: session.locks.microphone,
         cameraLocked: session.locks.camera, remoteStreams: session.remote.size,
+        audioConnection: { connected: !session.audioDisconnected, disconnected: session.audioDisconnected,
+          sendStopped: !audio || audio.readyState !== 'live',
+          receiveStopped: session.audioDisconnected && Array.from(session.remote.values()).every(entry =>
+            entry.audioSubscribed !== true && !entry.stream.getAudioTrack()?.enabled),
+          scope: 'local-offline-hrtc-audio-session', serverPermissionGranted: false, osPermissionGranted: false },
         voiceProtection: voiceMedia ? voiceMedia.state() : null,
         error: session.error || null };
     }
@@ -181,7 +186,9 @@
         const connected = last.roomJoined && last.connection === 'CONNECTED';
         ui.microphone.textContent = last.microphone ? 'Mute microphone' : 'Enable microphone';
         ui.camera.textContent = last.camera ? 'Turn camera off' : 'Turn camera on';
-        ui.microphone.disabled = !connected || last.microphoneLocked;
+        ui.microphone.disabled = !connected || last.microphoneLocked || last.audioConnection.disconnected;
+        ui.audioConnection.disabled = !connected;
+        ui.audioConnection.textContent = last.audioConnection.disconnected ? 'Connect audio' : 'Disconnect audio';
         ui.camera.disabled = !connected || last.cameraLocked;
       }
     }
@@ -316,7 +323,7 @@
     async function playRemote(session, entry) {
       ensureCurrent(session);
       if (!entry.playerId || session.remote.get(remoteKey(entry.stream)) !== entry) return;
-      await entry.stream.play(entry.playerId, { objectFit: 'contain', muted: false });
+      await entry.stream.play(entry.playerId, { objectFit: 'contain', muted: session.audioDisconnected });
       ensureCurrent(session);
       if (session.remote.get(remoteKey(entry.stream)) !== entry) return;
       if (session.devices.speakerId) await applySpeaker(entry, session.devices.speakerId);
@@ -331,7 +338,16 @@
         if (session.sdkJoin) await session.sdkJoin;
         ensureCurrent(session);
         if (session.remote.get(remoteKey(entry.stream)) !== entry) return;
-        await session.client.subscribe(entry.stream, { audio: true, video: true });
+        const audio = !session.audioDisconnected;
+        await session.client.subscribe(entry.stream, { audio, video: true });
+        ensureCurrent(session);
+        entry.audioSubscribed = audio;
+        if (session.audioDisconnected && audio) {
+          entry.stream.muteAudio();
+          await session.client.unsubscribe(entry.stream, { audio: true, video: false });
+          ensureCurrent(session);
+          entry.audioSubscribed = false;
+        }
       }).catch(error => { if (current(session)) report(session, error, 'receive'); });
     }
     function bindClient(session) {
@@ -387,6 +403,8 @@
           return Promise.reject(new TypeError('Invalid offline device setting: ' + key));
         if (boolean && value && session.locks[key])
           return Promise.reject(failure('OFFLINE_DEVICE_LOCKED', 'The conference does not permit enabling this device'));
+        if (key === 'microphone' && value && session.audioDisconnected)
+          return Promise.reject(failure('AUDIO_DISCONNECTED', 'Connect conference audio before enabling a microphone'));
       }
       // Disable tracks synchronously, including while an earlier device request
       // is awaiting the browser permission prompt or a signaling response.
@@ -411,6 +429,8 @@
         const desired = { ...session.desired };
         if (desired.microphone && session.locks.microphone || desired.camera && session.locks.camera)
           throw failure('OFFLINE_DEVICE_LOCKED', 'The conference does not permit enabling this device');
+        if (desired.microphone && session.audioDisconnected)
+          throw failure('AUDIO_DISCONNECTED', 'The queued microphone request was retired by audio disconnection');
         // An off request stops tracks immediately even if its queued revision
         // is superseded by on. Cached device flags alone cannot prove liveness.
         const audio = session.local && session.local.getAudioTrack();
@@ -488,6 +508,79 @@
         throw error;
       });
     }
+    function setAudioConnected(connected) {
+      if (typeof connected !== 'boolean') return Promise.reject(new TypeError('Audio connection state must be boolean'));
+      const session = active;
+      if (!session?.roomJoined || !current(session))
+        return Promise.reject(failure('OFFLINE_MEDIA_NOT_JOINED', 'No admitted offline audio session'));
+      if (!session.audioReceipts)
+        return Promise.reject(failure('AUDIO_SESSION_UNAVAILABLE', 'The provider cannot expose audio subscription receipts'));
+      const revision = ++session.audioRevision;
+      if (!connected) {
+        ++session.deviceRevision;
+        session.desired.microphone = false;
+        session.audioDisconnected = true;
+        for (const stream of session.captures) {
+          stream.muteAudio();
+          stream.getAudioTrack()?.stop();
+        }
+        for (const entry of session.remote.values()) entry.stream.muteAudio();
+      }
+      const check = () => {
+        ensureCurrent(session);
+        if (revision !== session.audioRevision) throw failure('AUDIO_REQUEST_RETIRED', 'A newer audio choice owns this session');
+      };
+      const work = session.audioQueue.catch(() => {}).then(async () => {
+        check();
+        if (!connected) await deviceRequest({ microphone: false });
+        check();
+        for (const entry of session.remote.values()) {
+          const apply = entry.pending.catch(() => {}).then(async () => {
+            check();
+            if (session.remote.get(remoteKey(entry.stream)) !== entry) return;
+            if (connected) await session.client.subscribe(entry.stream, { audio: true, video: true });
+            else await session.client.unsubscribe(entry.stream, { audio: true, video: false });
+            check();
+            entry.audioSubscribed = connected;
+          });
+          entry.pending = apply;
+          await apply;
+        }
+        check();
+        session.audioDisconnected = !connected;
+        if (connected) for (const entry of session.remote.values()) {
+          // The subscription was acknowledged before any receiver is resumed.
+          if (entry.audioSubscribed) {
+            entry.stream.unmuteAudio();
+            await playRemote(session, entry);
+            check();
+          }
+        }
+        const state = snapshot();
+        if (!connected && (!state.audioConnection.sendStopped || !state.audioConnection.receiveStopped))
+          throw failure('AUDIO_DISCONNECT_UNCONFIRMED', 'Offline capture or receive audio remains active');
+        session.error = null;
+        pulse(session);
+        return { ...state, error: null, ...state.audioConnection, configured: true, active: true,
+          source: 'offline-hrtc-publish-and-subscription-receipts' };
+      });
+      session.audioQueue = work;
+      return work.catch(async error => {
+        if (connected && current(session) && revision === session.audioRevision) {
+          session.audioDisconnected = true;
+          try {
+            for (const entry of session.remote.values()) {
+              entry.stream.muteAudio();
+              await session.client.unsubscribe(entry.stream, { audio: true, video: false });
+              ensureCurrent(session);
+              entry.audioSubscribed = false;
+            }
+          } catch (cleanupError) { terminal(session, cleanupError, 'audio-retirement'); }
+        }
+        if (current(session)) report(session, error, 'audio-connection');
+        throw error;
+      });
+    }
     function setDevice(kind, enabled, policy = {}) {
       if (typeof enabled !== 'boolean') return Promise.reject(new TypeError('Device state must be boolean'));
       const session = active;
@@ -542,11 +635,14 @@
     async function join(grant, context = {}) {
       if (disposed) throw failure('OFFLINE_MEDIA_DISPOSED', 'The media owner is disposed');
       if (active) throw failure('OFFLINE_MEDIA_BUSY', 'Retire the previous media room before joining another');
+      if (context.disconnectAudio !== undefined && typeof context.disconnectAudio !== 'boolean')
+        throw failure('INVALID_ARGUMENT', 'Offline audio disconnection must be boolean');
       const params = parameters(grant, context);
       const session = { params, context, sequence: ++sequence, viewSequence: 0, state: 'joining',
         roomJoined: false, retired: false, client: null, sdkJoin: null,
         listeners: [], captures: new Set(), remote: new Map(), local: null, voiceStream: null,
-        deviceQueue: Promise.resolve(), deviceRevision: 0,
+        deviceQueue: Promise.resolve(), deviceRevision: 0, audioQueue: Promise.resolve(), audioRevision: 0,
+        audioDisconnected: context.disconnectAudio === true,
         devices: { microphone: false, camera: false, microphoneId: '', cameraId: '', speakerId: '' },
         locks: { microphone: params.join.role === 2, camera: params.join.role === 2 } };
       session.desired = { ...session.devices };
@@ -558,6 +654,21 @@
         sdk.setAllowKeyLog(false);
         sdk.setParameter('accessStrategy', params.direct ? 'direct' : 'dispatch');
         session.client = sdk.createClient(params.config);
+        const updateSubscribe = session.client.updateSubscribe;
+        session.audioReceipts = typeof updateSubscribe === 'function';
+        if (session.audioDisconnected && !session.audioReceipts)
+          throw failure('AUDIO_SESSION_UNAVAILABLE', 'No-audio joining requires observable SDK subscription receipts');
+        if (session.audioReceipts) session.client.updateSubscribe = function (...args) {
+          const operation = updateSubscribe.apply(this, args);
+          if (!session.audioDisconnected) return operation;
+          return Promise.resolve(operation).then(receipt => {
+            if (receipt === null) return receipt;
+            if (!receipt || !['successSubscribeInfos', 'failSubscribeInfos', 'successUnsubscribeInfos', 'failUnsubscribeInfos']
+              .every(key => Array.isArray(receipt[key])) || receipt.failSubscribeInfos.length || receipt.failUnsubscribeInfos.length)
+              throw failure('AUDIO_SUBSCRIPTION_FAILED', 'HRTC did not confirm the offline audio subscription transition');
+            return receipt;
+          });
+        };
         if (voiceMedia) {
           const publish = session.client.publish;
           session.client.publish = function (stream, ...args) {
@@ -579,7 +690,7 @@
         session.connection = 'CONNECTED';
         pulse(session, 'room-joined');
         if (params.join.role !== 2 && (context.isMicOn === true || context.isCameraOn === true)) {
-          try { await deviceRequest({ microphone: context.isMicOn === true, camera: context.isCameraOn === true }); }
+          try { await deviceRequest({ microphone: !session.audioDisconnected && context.isMicOn === true, camera: context.isCameraOn === true }); }
           catch (_) { /* Reported above; admission does not imply device permission. */ }
         }
         ensureCurrent(session);
@@ -665,6 +776,10 @@
       camera.textContent = 'Turn camera on';
       camera.disabled = true;
       camera.addEventListener('click', () => userAction(() => setDevice('camera', !snapshot().camera)));
+      const audioConnection = doc.createElement('button');
+      audioConnection.textContent = 'Disconnect audio';
+      audioConnection.disabled = true;
+      audioConnection.addEventListener('click', () => userAction(() => setAudioConnected(snapshot().audioConnection.disconnected)));
       const leaveButton = doc.createElement('button');
       leaveButton.textContent = 'Leave conference';
       leaveButton.addEventListener('click', () => {
@@ -681,14 +796,15 @@
         selects[kind] = select;
         controls.append(wrapper);
       }
-      controls.append(microphone, camera, leaveButton);
+      controls.append(audioConnection, microphone, camera, leaveButton);
       root.append(status, local, remote, controls);
-      ui = { document: doc, local, remote, status, microphone, camera, selects };
+      ui = { document: doc, local, remote, status, microphone, camera, audioConnection, selects };
     }
     if (scope.navigator && scope.navigator.mediaDevices)
       scope.navigator.mediaDevices.addEventListener('devicechange', devicesChanged);
     if (ui) devicesChanged();
-    return Object.freeze({ join, leave, dispose, snapshot, stats, enumerateDevices, setDevices: deviceRequest, configureVoice, setRole,
+    return Object.freeze({ join, leave, dispose, snapshot, stats, enumerateDevices, setDevices: deviceRequest,
+      setAudioConnected, configureVoice, setRole,
       voiceState: () => voiceMedia ? voiceMedia.state() : null,
       setMicrophone: (enabled, policy) => setDevice('microphone', enabled, policy),
       setCamera: (enabled, policy) => setDevice('camera', enabled, policy) });

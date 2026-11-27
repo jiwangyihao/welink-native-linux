@@ -259,6 +259,9 @@ async function surfaceCases() {
     }
     await linkCase((ordinary ? 'plugin/im/dist/static/js' : 'plugin/im/dist/im/static/js') + '/MessagePositionCardComp.chunk.js');
   }
-  console.log(JSON.stringify({ passed: true, groups, surface, scope: 'Synthetic isolated regressions; no account or network access' }));
+  const report = { passed: true, groups, surface, scope: 'Synthetic isolated regressions; no account or network access' };
+  if (process.env.WELINK_TEST_OUTPUT)
+    fs.writeFileSync(path.join(process.env.WELINK_TEST_OUTPUT, 'result.json'), JSON.stringify(report, null, 2) + '\n', { mode: 0o600 });
+  console.log(JSON.stringify(report));
   if (ui) require('electron').app.exit(0);
 })().catch(error => { console.error(error.stack || error); if (ui) require('electron').app.exit(1); else process.exitCode = 1; });

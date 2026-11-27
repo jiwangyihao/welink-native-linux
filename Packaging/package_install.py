@@ -26,40 +26,62 @@ sys.path.insert(0, str(ROOT))
 import seed
 sys.path.insert(0, str(ROOT / "tools"))
 from acquire_image_inputs import add_input_arguments, prepare_image_inputs
+from native_product import assert_profile_product
 
-APM_PACKAGE = "cn.edu.hit.welink.native.apm"
-CONSENT = ("此非官方原生版需要从 HIT／华为固定上游下载原版资源（约 307 MB），仅解包，不运行 Windows 安装程序。"
-           "商业素材不包含在此软件包中。请确认你有权按上游条款获取、使用这些资源。"
-           "安装将在用户目录重建镜像，不导入 Wine 账号，不改变已有默认关联。是否继续？")
+def package_identity(args):
+    manifest = seed.load(ROOT)
+    product = seed.parse_build(manifest["build"])["product"]
+    if args.product is not None and args.product != product["id"]:
+        raise RuntimeError("Selected product does not match the installed package recipe")
+    if ROOT.parent.parent == Path("/opt/apps") and ROOT.parent.name != product["packageName"]:
+        raise RuntimeError("Installed package path does not match its recipe product")
+    lock = ROOT / "tools" / product["inputLock"]
+    vendor = json.loads(lock.read_bytes())["vendor"]
+    if seed.for_vendor({"productName": vendor["product"], "version": vendor["packageVersion"]}) != product:
+        raise RuntimeError("Package acquisition lock belongs to another upstream product")
+    if args.input_lock is not None and args.input_lock.read_bytes() != lock.read_bytes():
+        raise RuntimeError("Selected acquisition lock does not match the installed package recipe")
+    args.input_lock = lock
+    return manifest, product
+
+
+def consent(product):
+    lock = json.loads((ROOT / "tools" / product["inputLock"]).read_bytes())
+    total = sum(lock[key]["size"] for key in ("vendor", "hrtc", "background")) + lock["background"]["license"]["size"]
+    return (f"此非官方原生版需要获取 {lock['vendor']['product']} {lock['vendor']['packageVersion']} 和华为固定上游资源"
+            f"（共 {total:,} 字节，约 {total / 1000000:.1f} MB），仅解包，不运行 Windows 安装程序。"
+            "商业素材不包含在此软件包中。请确认你有权按上游条款获取、使用这些资源。"
+            "安装将在独立用户目录重建镜像，不导入其他产品或 Wine 账号，不改变已有默认关联。是否继续？")
 
 
 def status(message):
     print(message, flush=True)
 
 
-def context():
+def context(product):
     if os.geteuid() == 0:
         raise RuntimeError("请以桌面用户运行；不要使用 sudo 启动应用或整个安装器。")
     home = Path.home().absolute()
     if home.resolve() != home or home.stat().st_uid != os.getuid():
         raise RuntimeError("HOME 必须是当前用户拥有的真实目录。")
     apm = os.environ.get("WELINK_NATIVE_APM_PACKAGE", "")
-    if apm and (apm != APM_PACKAGE or os.environ.get("IS_ACE_ENV") != "1" or os.environ.get("APM_PKG_NAME") != apm):
-        raise RuntimeError("APM 安装必须通过真实 APM 启动器进入指定容器。")
-    install = home / (".local/opt/hit-welink-native-apm" if apm else ".local/opt")
-    profile = Path(os.environ.get("WELINK_NATIVE_PROFILE_DIR", str(home / (
-        ".local/share/hit-welink-native-apm/profile" if apm else ".local/share/hit-welink-native/profile"))))
+    if apm and (apm != product["packageName"] + ".apm" or os.environ.get("IS_ACE_ENV") != "1" or os.environ.get("APM_PKG_NAME") != apm):
+        raise RuntimeError("APM 安装必须通过真实 APM 启动器进入同一产品容器。")
+    state = product["stateName"] + ("-apm" if apm else "")
+    install = home / ".local/opt" / state if apm else home / ".local/opt"
+    profile = Path(os.environ.get("WELINK_NATIVE_PROFILE_DIR", str(home / ".local/share" / state / "profile")))
     if not profile.is_absolute() or profile.resolve() != profile:
         raise RuntimeError("资料目录必须是绝对、规范路径。")
-    launcher = home / (".local/bin/hit-welink-native-apm" if apm else ".local/bin/hit-welink-native")
+    assert_profile_product(profile, product, apm or None, home=home)
+    launcher = home / ".local/bin" / state
     return home, install, profile, launcher, apm
 
 
-def installed_image(launcher, install):
+def installed_image(launcher, install, product):
     if not launcher.is_file() or launcher.is_symlink():
         return None
     text = launcher.read_text()
-    if "# HIT native desktop integration" not in text:
+    if "# " + ("HIT" if product["id"] == "hit" else "WeLink") + " native desktop integration" not in text:
         raise RuntimeError("已有同名启动器不属于本项目，拒绝覆盖。")
     entries = [shlex.split(line[6:]) for line in text.splitlines() if line.startswith("image=")]
     if len(entries) != 1 or len(entries[0]) != 1:
@@ -67,11 +89,10 @@ def installed_image(launcher, install):
     image = Path(entries[0][0])
     if image.resolve() != image or image.parent.parent != install:
         raise RuntimeError("已有启动器指向不同安装根目录，拒绝自动迁移。")
-    value = json.loads((image / "resources/app/native/build.json").read_text())
-    match = seed.VERSION.fullmatch(value.get("build", ""))
-    if not match or not (image / "electron").is_file():
+    parsed = seed.image_identity(image, product["id"])
+    if not (image / "electron").is_file():
         raise RuntimeError("已有原生镜像不完整。")
-    return image, int(match.group(1).split(".")[1])
+    return image, parsed["revision"]
 
 
 def protected_sandbox(source, directory, expected, namespace_sandbox):
@@ -107,13 +128,14 @@ def protected_sandbox(source, directory, expected, namespace_sandbox):
 
 
 def supervisor_module(image):
+    sys.dont_write_bytecode = True
     spec = importlib.util.spec_from_file_location("welink_package_supervisor", image / "resources/app/native/update_supervisor.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-def activate(home, profile, launcher, image, apm, previous):
+def activate(home, profile, launcher, image, apm, previous, product):
     supervisor = supervisor_module(image)
     gate = supervisor.open_profile_gate(profile)
     try:
@@ -132,7 +154,7 @@ def activate(home, profile, launcher, image, apm, previous):
             config_home = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
             if not config_home.is_absolute():
                 raise RuntimeError("XDG_CONFIG_HOME must be absolute.")
-            identifier = (apm or "cn.edu.hit.welink.native") + "-" + hashlib.sha256(os.fsencode(profile)).hexdigest()[:16]
+            identifier = (apm or product["packageName"]) + "-" + hashlib.sha256(os.fsencode(profile)).hexdigest()[:16]
             autostart = config_home / "autostart" / (identifier + ".desktop")
             if autostart.exists() or autostart.is_symlink():
                 # The installer checks ownership and preserves explicit disabled state.
@@ -166,9 +188,9 @@ def activate(home, profile, launcher, image, apm, previous):
 
 
 def setup(args):
-    home, install, profile, launcher, apm = context()
-    manifest = seed.load(ROOT)
-    previous = installed_image(launcher, install)
+    manifest, product = package_identity(args)
+    home, install, profile, launcher, apm = context(product)
+    previous = installed_image(launcher, install, product)
     target_version = int(manifest["version"].split(".")[1])
     if previous and previous[1] >= target_version:
         status("保留当前或更新的原生镜像，不降级、不覆盖资料")
@@ -179,7 +201,7 @@ def setup(args):
     lock = os.open(install / ".native-image-install.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        destination = install / ("hit-welink-native-" + manifest["version"])
+        destination = install / (product["stateName"] + "-" + manifest["version"])
         if destination.is_symlink():
             raise RuntimeError("拒绝链接形式的安装目标。")
         image = destination / "image"
@@ -188,11 +210,11 @@ def setup(args):
             seed.verify(image, manifest, bool(apm))
         else:
             if not args.accept_vendor_terms:
-                raise RuntimeError("首次安装必须确认上游使用授权；运行 --accept-vendor-terms 或从桌面菜单确认。")
+                raise RuntimeError(consent(product) + " 首次安装必须确认上游使用授权；运行 --accept-vendor-terms 或从桌面菜单确认。")
             stage = Path(tempfile.mkdtemp(prefix=".package-" + manifest["version"] + "-", dir=install))
             try:
                 args.output = stage / "inputs"
-                args.cache = args.cache or home / (".cache/hit-welink-native-apm/archives" if apm else ".cache/hit-welink-native/archives")
+                args.cache = args.cache or home / ".cache" / (product["stateName"] + ("-apm" if apm else "")) / "archives"
                 status("获取并校验固定上游输入；不执行原版 Windows 安装程序")
                 inputs = prepare_image_inputs(args)
                 seed.materialize(ROOT, inputs, stage / "image", manifest,
@@ -205,7 +227,7 @@ def setup(args):
             finally:
                 if stage.exists():
                     shutil.rmtree(stage)
-        activate(home, profile, launcher, image, apm, previous)
+        activate(home, profile, launcher, image, apm, previous, product)
         status("原生镜像与桌面入口安装完成；默认关联和账号资料保留")
         return launcher
     finally:
@@ -213,21 +235,21 @@ def setup(args):
 
 
 def gui_setup(args):
-    home, install, profile, launcher, apm = context()
-    manifest = seed.load(ROOT)
-    previous = installed_image(launcher, install)
+    manifest, product = package_identity(args)
+    home, install, profile, launcher, apm = context(product)
+    previous = installed_image(launcher, install, product)
     if previous and previous[1] >= int(manifest["version"].split(".")[1]):
         return launcher
-    image = install / ("hit-welink-native-" + manifest["version"]) / "image"
+    image = install / (product["stateName"] + "-" + manifest["version"]) / "image"
     if not image.exists() and not args.accept_vendor_terms:
-        if subprocess.run(["zenity", "--question", "--title=WeLink Native 首次安装", "--width=520", "--text=" + CONSENT]).returncode:
+        if subprocess.run(["zenity", "--question", "--title=WeLink Native 首次安装", "--width=520", "--text=" + consent(product)]).returncode:
             raise InterruptedError("用户取消安装，未修改原有安装或资料。")
     arguments = [sys.executable, "-I", str(Path(__file__).resolve()), "--no-gui", "--no-launch", "--accept-vendor-terms"]
     for name in ("cache", "vendor_installer", "hrtc_bundle", "background_archive", "background_license"):
         value = getattr(args, name)
         if value is not None:
             arguments += ["--" + name.replace("_", "-"), str(value)]
-    log_root = home / (".cache/hit-welink-native-apm" if apm else ".cache/hit-welink-native")
+    log_root = home / ".cache" / (product["stateName"] + ("-apm" if apm else ""))
     log_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (log_root / "package-install.log").open("wb") as log:
         worker = subprocess.Popen(arguments, stdout=subprocess.PIPE, stderr=log, start_new_session=True)
@@ -278,6 +300,8 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     add_input_arguments(parser)
+    parser.set_defaults(input_lock=None)
+    parser.add_argument("--product", choices=tuple(seed.PRODUCTS), help="Require this product; the installed recipe always determines identity")
     parser.add_argument("--cache", type=Path, help="hash-checked upstream archive cache")
     parser.add_argument("--no-launch", action="store_true", help="prepare and activate without opening the application")
     parser.add_argument("--no-gui", action="store_true", help="use terminal output and explicit upstream consent")

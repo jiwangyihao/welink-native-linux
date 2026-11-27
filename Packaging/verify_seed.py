@@ -2,6 +2,8 @@
 """Consumer-visible recipe integrity and redistribution boundary regressions."""
 import base64
 import contextlib
+import fcntl
+import hashlib
 import io
 import json
 import os
@@ -20,6 +22,8 @@ import build_deb
 
 
 class SeedTests(unittest.TestCase):
+    PRODUCT = "hit"
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
@@ -27,14 +31,21 @@ class SeedTests(unittest.TestCase):
         self.image = self.root / "sealed"
         self.inputs = self.root / "inputs"
         self.inputs.mkdir()
-        shutil.copyfile(seed.TOOLS / "image-inputs.lock.json", self.inputs / "image-inputs.lock.json")
+        self.product = seed.PRODUCTS[self.PRODUCT]
+        shutil.copyfile(seed.TOOLS / self.product["inputLock"], self.inputs / "image-inputs.lock.json")
+        package = json.dumps({"productName": self.product["vendorProduct"], "version": self.product["vendorVersion"]}).encode()
+        self.put(self.inputs / "vendor-app/package.json", package)
+        self.put(self.image / "resources/app/package.json", package)
         self.vendor = b"function original(){return 'lawfully supplied fixture';}\n" * 250
         self.target = self.vendor + b"// native integration\n"
         self.put(self.inputs / "vendor-app/pedestal/code.js", self.vendor)
         self.put(self.image / "resources/app/pedestal/code.js", self.target)
         self.put(self.inputs / "providers/provider.js", b"private provider fixture")
         self.put(self.image / "resources/app/native/vendor/provider.js", b"private provider fixture")
-        self.put(self.image / "resources/app/native/build.json", json.dumps({"build": "hit-native-linux-ia32-r45.14"}).encode())
+        self.put(self.image / "resources/app/native/build.json", json.dumps({
+            "build": self.product["buildPrefix"] + f"-r{self.product['versionMajor']}.14",
+            "platform": "linux", "arch": "ia32", "product": self.PRODUCT,
+            "upstream": {"product": self.product["vendorProduct"], "version": self.product["vendorVersion"]}}).encode())
         self.put(self.image / "resources/app/native/launch-welink", b"#!/bin/sh\nexit 0\n", 0o755)
         self.put(self.image / "resources/app/native/lib/fixture.so", b"first-party fixture bytes")
         self.put(self.image / "resources/app/native/vendor/management/node_modules/agent-base/LICENSE", b"MIT license fixture")
@@ -123,9 +134,11 @@ class SeedTests(unittest.TestCase):
             shutil.copyfile(sources / name, self.output / name)
         tools = self.output / "tools"
         tools.mkdir()
-        for name in ("acquire.py", "acquire_image_inputs.py", "delta.py", "install_desktop.py",
-                     "image-inputs.lock.json", "custom-background.integrity.json"):
+        for name in ("acquire.py", "acquire_image_inputs.py", "extract_asar.py", "delta.py", "install_desktop.py",
+                     "image-inputs.lock.json", "image-inputs.welink.lock.json", "custom-background.integrity.json"):
             shutil.copyfile(seed.TOOLS / name, tools / name)
+        for name in ("native_product.py", "native_products.json"):
+            shutil.copyfile(sources.parent / "NativeIntegration" / name, tools / name)
         self.put(self.output / "bin/launch", build_deb.LAUNCH.encode(), 0o755)
         self.put(self.output / "bin/setup", build_deb.SETUP.encode(), 0o755)
         aliases = self.root / "command aliases"
@@ -140,13 +153,42 @@ class SeedTests(unittest.TestCase):
                                     capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertIn("sudo" if os.geteuid() == 0 else "--accept-vendor-terms", result.stderr)
-            self.assertFalse((home / ".local/share/hit-welink-native/profile").exists())
-            self.assertFalse((home / ".cache/hit-welink-native/archives").exists())
+            self.assertFalse((home / ".local/share" / self.product["stateName"] / "profile").exists())
+            self.assertFalse((home / ".cache" / self.product["stateName"] / "archives").exists())
         help_result = subprocess.run([str(aliases / "setup"), "--help"], env=environment,
                                      capture_output=True, text=True, timeout=10)
         self.assertEqual(help_result.returncode, 0, help_result.stderr)
         self.assertIn("--vendor-installer", help_result.stdout)
         self.assertIn("--no-launch", help_result.stdout)
+
+
+    def test_selected_product_must_match_image(self):
+        with self.assertRaisesRegex(ValueError, "Selected product"):
+            seed.create(self.image, self.inputs, self.output, "a" * 40, "welink" if self.PRODUCT == "hit" else "hit")
+        self.assertFalse(self.output.exists())
+
+    def test_build_cannot_relabel_other_vendor(self):
+        other = seed.PRODUCTS["welink" if self.PRODUCT == "hit" else "hit"]
+        self.put(self.image / "resources/app/package.json", json.dumps({"productName": other["vendorProduct"], "version": other["vendorVersion"]}).encode())
+        with self.assertRaisesRegex(ValueError, "product"):
+            self.package()
+
+    def test_seed_cannot_cross_product_family(self):
+        manifest = self.package()
+        manifest["product"] = "welink" if self.PRODUCT == "hit" else "hit"
+        (self.output / "seed.json").write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "product/version"):
+            seed.load(self.output)
+
+    def test_identity_helpers_are_exact_public_exceptions(self):
+        for name in ("native_product.js", "native_product.py", "native_products.json"):
+            self.assertTrue(seed.public_literal("resources/app/" + name))
+        self.assertFalse(seed.public_literal("resources/app/vendor-secret.js"))
+        self.assertFalse(seed.public_literal("resources/app/pedestal/logo.png"))
+
+
+class OrdinarySeedTests(SeedTests):
+    PRODUCT = "welink"
 
 
 class PackageActivationTests(unittest.TestCase):
@@ -170,9 +212,11 @@ class PackageActivationTests(unittest.TestCase):
             shutil.copyfile(sources / name, self.package / name)
         tools = self.package / "tools"
         tools.mkdir()
-        for name in ("acquire.py", "acquire_image_inputs.py", "delta.py", "install_desktop.py",
-                     "image-inputs.lock.json", "custom-background.integrity.json"):
+        for name in ("acquire.py", "acquire_image_inputs.py", "extract_asar.py", "delta.py", "install_desktop.py",
+                     "image-inputs.lock.json", "image-inputs.welink.lock.json", "custom-background.integrity.json"):
             shutil.copyfile(seed.TOOLS / name, tools / name)
+        for name in ("native_product.py", "native_products.json"):
+            shutil.copyfile(self.integration / name, tools / name)
         self.environment = {"HOME": str(self.home), "PATH": os.environ.get("PATH", os.defpath),
                             "LANG": "C.UTF-8", "XDG_CONFIG_HOME": str(self.root / "desktop config"),
                             "XDG_DATA_HOME": str(self.home / ".local/share")}
@@ -202,30 +246,40 @@ console.log(JSON.stringify({ filename: settings.filename, enabled: settings.get(
             capture_output=True, check=True, timeout=15)
         return json.loads(result.stdout)
 
-    def prepare(self, disabled=None, apm=False, absent=False, default_config=False):
-        self.apm = "cn.edu.hit.welink.native.apm" if apm else ""
-        name = "hit-welink-native-apm" if apm else "hit-welink-native"
+    def prepare(self, disabled=None, apm=False, absent=False, default_config=False, product="hit"):
+        self.product = seed.PRODUCTS[product]
+        self.apm = self.product["packageName"] + ".apm" if apm else ""
+        name = self.product["stateName"] + ("-apm" if apm else "")
+        major = self.product["versionMajor"]
         if apm:
             self.environment.update(WELINK_NATIVE_APM_PACKAGE=self.apm, APM_PKG_NAME=self.apm, IS_ACE_ENV="1")
         if default_config:
             del self.environment["XDG_CONFIG_HOME"]
         self.config = Path(self.environment.get("XDG_CONFIG_HOME", self.home / ".config"))
-        self.install = self.home / (".local/opt/hit-welink-native-apm" if apm else ".local/opt")
+        self.install = self.home / ".local/opt" / name if apm else self.home / ".local/opt"
         self.profile = self.home / ".local/share" / name / "profile"
         self.profile.mkdir(parents=True, mode=0o700)
         self.put(self.profile / ".welink-native-profile", b"welink-native-profile-v1\n")
+        self.put(self.profile / ".native-product.json", json.dumps({"format": 1, "product": product, "apmPackage": self.apm or None}).encode())
         self.put(self.profile / "sentinel", b"existing profile state\n")
         self.launcher = self.home / ".local/bin" / name
-        self.desktop = self.home / ".local/share/applications" / ((self.apm or name) + ".desktop")
-        self.base = self.install / "hit-welink-native-r45.1/image"
-        self.target = self.install / "hit-welink-native-r45.2/image"
-        for image, version in ((self.base, "r45.1"), (self.target, "r45.2")):
+        self.desktop = self.home / ".local/share/applications" / ((self.apm + ".desktop") if apm else (
+            "hit-welink-native.desktop" if product == "hit" else self.product["packageName"] + ".desktop"))
+        self.base = self.install / f"{self.product['stateName']}-r{major}.1/image"
+        self.target = self.install / f"{self.product['stateName']}-r{major}.2/image"
+        for image, version in ((self.base, f"r{major}.1"), (self.target, f"r{major}.2")):
             native = image / "resources/app/native"
             native.mkdir(parents=True)
             shutil.copyfile(self.integration / "update_supervisor.py", native / "update_supervisor.py")
+            for filename in ("native_product.py", "native_products.json"):
+                shutil.copyfile(self.integration / filename, native / filename)
+            self.put(image / "resources/app/package.json", json.dumps({
+                "productName": self.product["vendorProduct"], "version": self.product["vendorVersion"]}).encode())
             shutil.copyfile(Path(sys.executable).resolve(), image / "electron")
             (image / "electron").chmod(0o755)
-            self.put(native / "build.json", json.dumps({"build": "hit-native-linux-ia32-" + version}).encode())
+            self.put(native / "build.json", json.dumps({"build": self.product["buildPrefix"] + "-" + version,
+                "platform": "linux", "arch": "ia32", "product": product,
+                "upstream": {"product": self.product["vendorProduct"], "version": self.product["vendorVersion"]}}).encode())
             self.put(native / "activation_probe.py", b'''import json, os, sys
 from pathlib import Path
 receipt = Path(os.environ["PACKAGE_ACTIVATION_RECEIPT"])
@@ -279,9 +333,10 @@ from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import package_install
 home, profile, launcher, image, install = map(Path, sys.argv[2:7])
-previous = package_install.installed_image(launcher, install)
-package_install.activate(home, profile, launcher, image, sys.argv[7], previous)
-if package_install.installed_image(launcher, install)[0] != image:
+product = package_install.seed.image_identity(image)["product"]
+previous = package_install.installed_image(launcher, install, product)
+package_install.activate(home, profile, launcher, image, sys.argv[7], previous, product)
+if package_install.installed_image(launcher, install, product)[0] != image:
     raise RuntimeError("Package activation did not select the requested image")
 ''', str(self.package), str(self.home), str(self.profile), str(self.launcher), str(self.target),
             str(self.install), self.apm], env=self.environment, capture_output=True, text=True, timeout=30)
@@ -377,6 +432,72 @@ if package_install.installed_image(launcher, install)[0] != image:
         self.assertEqual(self.snapshot(self.autostart), self.before[self.autostart])
         self.assert_retained()
         self.assert_backup()
+
+    def test_ordinary_autostart_and_profile_stay_isolated(self):
+        self.prepare(product="welink")
+        hit = self.home / ".local/share/hit-welink-native/profile/sentinel"
+        self.put(hit, b"retained HIT profile")
+        self.activate()
+        self.assert_migrated(True)
+        self.assertEqual(hit.read_bytes(), b"retained HIT profile")
+        self.assertFalse((self.home / ".local/bin/hit-welink-native").exists())
+
+    def test_ordinary_apm_activation_preserves_host_profile(self):
+        self.prepare(product="welink", apm=True)
+        self.activate()
+        self.assertEqual(self.snapshot(self.autostart), self.before[self.autostart])
+        self.assert_retained()
+        self.assert_backup()
+
+    def test_ordinary_rejects_hit_previous_image(self):
+        self.prepare(product="welink")
+        self.put(self.base / "resources/app/native/build.json", json.dumps({
+            "build": "hit-native-linux-ia32-r45.1", "platform": "linux", "arch": "ia32"}).encode())
+        self.put(self.base / "resources/app/package.json", json.dumps({"productName": "HIT APP", "version": "7.47.6"}).encode())
+        self.activate(succeeds=False)
+        for path, before in self.before.items():
+            self.assertEqual(self.snapshot(path), before)
+
+    def test_ordinary_apm_rejects_hit_package_context(self):
+        self.prepare(product="welink", apm=True)
+        command = [sys.executable, "-I", str(self.package / "tools/install_desktop.py"),
+                   "--image", str(self.target), "--home", str(self.home), "--apm-package", "cn.edu.hit.welink.native.apm",
+                   "--preserve-defaults", "--plan"]
+        result = subprocess.run(command, env=self.environment, capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("APM package does not match", result.stderr)
+
+
+    def test_failed_profile_gate_preserves_seed_inventory_for_retry(self):
+        self.prepare(product="welink")
+        inputs = self.root / "recipe-inputs"
+        inputs.mkdir()
+        shutil.copyfile(seed.TOOLS / self.product["inputLock"], inputs / "image-inputs.lock.json")
+        for name in ("package.json", "pedestal/resources/icon/app.png"):
+            target = inputs / "vendor-app" / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(self.target / "resources/app" / name, target)
+        for path in self.target.rglob("*"):
+            if path.is_file() and not path.is_symlink():
+                path.chmod(0o755 if path.stat().st_mode & 0o111 else 0o644)
+        with contextlib.redirect_stdout(io.StringIO()):
+            manifest = seed.create(self.target, inputs, self.root / "retry-recipe", "a" * 40)
+        directory = self.profile.parent / ".welink-native-profile-gates"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        filename = directory / (hashlib.sha256(os.fsencode(self.profile)).hexdigest() + ".lock")
+        with filename.open("wb") as gate:
+            os.fchmod(gate.fileno(), 0o600)
+            fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.activate(succeeds=False)
+            self.assertIn("正常退出", result.stderr)
+        # A failed activation must not add a supervisor/helper bytecode cache to
+        # the sealed image. The next setup attempt uses this exact inventory.
+        self.assertFalse(list(self.target.rglob("__pycache__")))
+        seed.verify(self.target, manifest, namespace_sandbox=True)
+        self.activate()
+        seed.verify(self.target, manifest, namespace_sandbox=True)
+        self.assert_migrated(True)
+
 
     def fail_after_integration(self, external_edit=False):
         # Fault injection happens only after the real installer has completed its

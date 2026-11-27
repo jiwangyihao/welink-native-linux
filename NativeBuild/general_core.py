@@ -41,14 +41,18 @@ def install(app, require):
     require(remote.count("'./HwTup':()=>_0x42b271['e'](0x1107)") == 1 and
             remote.count("(()=>()=>_0x42b271(0xad47))") == 1,
             "Unexpected ordinary HwTup federation export")
+    host = (app / "pedestal/js/bundle.js").read_text(encoding="utf-8")
+    require(host.count("0x1c1a:[0x1c1a]") == 1 and
+            host.count("0x1c1a:[_0x481dd2(0xfa),_0x481dd2(0xd6),0x7b54]") == 1,
+            "Unexpected ordinary host HwTup remote mapping")
     startup = ("LazyLoad[_0x4f387b(0x14d)]('coreRsHttp',"
                "_0x4f387b(0x109),_0x4f387b(0x166))")
     # The HTTP SDK has already initialized coreRsHttp at this point; upstream
     # reuses that lazy-loader cache key for HwTup. Its result is not a core-ready
-    # flag. Use webpack's real cache and assert the ordinary SDK side effects,
-    # returning the existing HTTP object without creating any readiness global.
+    # flag. Use host remote 7194, not container-local module 44359. Preserve the
+    # real remote loader/cache and assert SDK side effects before continuing.
     load_core = (
-        '_0x2ff1db.e(4359).then(()=>{_0x2ff1db(44359);const sdk=window.coreTup;'
+        '_0x2ff1db.e(7194).then(()=>{_0x2ff1db(7194);const sdk=window.coreTup;'
         'if(!sdk||typeof sdk.loginSDK?.loginInit!=="function"||'
         'typeof sdk.loginSDK?.loginLogicAuthorize!=="function"||'
         'typeof sdk.utilSDK?.getRegInfo!=="function"||'

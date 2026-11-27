@@ -6,6 +6,11 @@
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const media = require('./meeting_offline_media');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const { MeetingNativeWeb } = require('./meeting_native_web');
+const { OfflineConference } = require('./meeting_offline_session');
 
 function deferred() {
   let resolve, reject;
@@ -43,7 +48,20 @@ function fixture({ joinGate, captureGate, captureError, leaveError, appError, st
       };
       client.publish = async stream => { calls.push(['publish', stream]); };
       client.unpublish = async stream => { calls.push(['unpublish', stream]); };
-      client.subscribe = async (stream, options) => { calls.push(['subscribe', stream, options]); };
+      client.updateSubscribe = async () => ({ successSubscribeInfos: [], successUnsubscribeInfos: [],
+        failSubscribeInfos: client.subscriptionFailure ? [{}] : [], failUnsubscribeInfos: [] });
+      // Like HRTC, the public methods discard updateSubscribe's failure arrays.
+      // The production adapter must inspect the actual internal receipt.
+      client.subscribe = async (stream, options) => {
+        calls.push(['subscribe', stream, options]);
+        await client.updateSubscribe();
+        if (stream.audio) stream.audio.enabled = options.audio === true;
+      };
+      client.unsubscribe = async (stream, options) => {
+        calls.push(['unsubscribe', stream, options]);
+        await client.updateSubscribe();
+        if (options.audio && stream.audio) stream.audio.enabled = false;
+      };
       client.getLocalAudioStats = async () => new Map([['local', { bytesSent: 320, packetsSent: 4 }]]);
       client.getRemoteAudioStats = async () => new Map([['remote', { bytesReceived: 240, packetsReceived: 3 }]]);
       clients.push(client);
@@ -66,6 +84,7 @@ function fixture({ joinGate, captureGate, captureError, leaveError, appError, st
         getAudioTrack: () => stream.audio,
         getVideoTrack: () => stream.video,
         muteAudio() { if (stream.audio) stream.audio.enabled = false; },
+        unmuteAudio() { if (stream.audio) stream.audio.enabled = true; },
         muteVideo() { if (stream.video) stream.video.enabled = false; },
         close() {
           ++stream.closed;
@@ -79,6 +98,26 @@ function fixture({ joinGate, captureGate, captureError, leaveError, appError, st
   };
   const owner = media.create({ sdk, emit: (event, value) => { events.push({ event, value }); } });
   return { owner, calls, events, clients, streams };
+}
+
+function audioFacade(renderer) {
+  // Load the actual facade without starting FFI or a commercial client. Only
+  // its renderer transport is instrumented; the provider/offline methods below
+  // and the media implementation under test are the real first-party code.
+  const target = path.resolve(__dirname, '../NativeIntegration/meeting_service.js');
+  const module = { exports: {} };
+  vm.runInNewContext(fs.readFileSync(target, 'utf8'), {
+    module, console,
+    require(name) {
+      if (name === 'path') return path;
+      if (name === './meeting_renderer') return { createBridge: () => renderer };
+      if (name === './meeting_directory') return { nativeDirectoryReply() { throw Error('Unexpected directory request'); } };
+      if (name === './meeting_native_capabilities') return {};
+      throw Error('Unexpected facade dependency: ' + name);
+    }
+  }, { filename: target });
+  return module.exports.createService({ window: {}, Pedestal: {}, sdk: {},
+    getStore: () => ({ getStore: () => undefined, setStore() { throw Error('Unexpected store mutation'); } }) });
 }
 
 async function verify() {
@@ -179,6 +218,137 @@ async function verify() {
   await assert.rejects(initial.owner.stats(), {code:'OFFLINE_MEDIA_NOT_JOINED'});
   await initial.owner.dispose();
 
+  // noAudio is an audio-session choice: no microphone acquisition, no remote
+  // audio subscription, and reconnect never bypasses an explicit unmute/lock.
+  const disconnected = fixture();
+  const noAudio = await disconnected.owner.join(admission(), { ...context, isMicOn: true, disconnectAudio: true });
+  assert.equal(noAudio.audioConnection.disconnected, true);
+  assert.equal(disconnected.streams.length, 0, 'noAudio must not acquire a microphone first and mute it later');
+  const remoteAudio = { enabled: false, readyState: 'live', stop() { this.readyState = 'ended'; } };
+  const remote = { audio: remoteAudio, getUserId: () => 'remote-audio', getType: () => 'main',
+    getAudioTrack: () => remoteAudio, getVideoTrack: () => null,
+    muteAudio() { remoteAudio.enabled = false; }, unmuteAudio() { remoteAudio.enabled = true; },
+    close() { remoteAudio.stop(); } };
+  disconnected.clients[0].emit('stream-added', { stream: remote });
+  await tick();
+  assert.equal(disconnected.calls.find(call => call[0] === 'subscribe')[2].audio, false);
+  await assert.rejects(disconnected.owner.setMicrophone(true), { code: 'AUDIO_DISCONNECTED' });
+  const connectedAudio = await disconnected.owner.setAudioConnected(true);
+  assert.equal(connectedAudio.connected, true);
+  assert.equal(remoteAudio.enabled, true);
+  assert.equal(disconnected.streams.length, 0, 'Receive reconnection does not acquire or unmute a microphone');
+  await disconnected.owner.setMicrophone(false, { locked: true });
+  await disconnected.owner.setAudioConnected(false);
+  await disconnected.owner.setAudioConnected(true);
+  await assert.rejects(disconnected.owner.setMicrophone(true), { code: 'OFFLINE_DEVICE_LOCKED' });
+  await disconnected.owner.setMicrophone(false, { locked: false });
+  await disconnected.owner.setDevices({ microphone: true, camera: true });
+  const outgoing = disconnected.streams[0].audio;
+  const disconnectingAudio = disconnected.owner.setAudioConnected(false);
+  assert.equal(outgoing.readyState, 'ended', 'Disconnect stops actual capture before waiting on SDP');
+  const offAudio = await disconnectingAudio;
+  assert.equal(offAudio.sendStopped, true);
+  assert.equal(offAudio.receiveStopped, true);
+  assert.equal(offAudio.camera, true, 'Audio disconnection preserves video');
+  assert.equal(offAudio.serverPermissionGranted, false);
+  assert.equal(offAudio.osPermissionGranted, false);
+  disconnected.clients[0].subscriptionFailure = true;
+  await assert.rejects(disconnected.owner.setAudioConnected(true), { code: 'AUDIO_SUBSCRIPTION_FAILED' });
+  disconnected.clients[0].subscriptionFailure = false;
+  await disconnected.owner.dispose();
+  const lateGate = deferred(), lateAudio = fixture({ captureGate: lateGate });
+  await lateAudio.owner.join(admission(), context);
+  const pendingMicrophone = lateAudio.owner.setMicrophone(true);
+  await tick();
+  const retiredDisconnect = lateAudio.owner.setAudioConnected(false);
+  retiredDisconnect.catch(() => {});
+  const latestReconnect = lateAudio.owner.setAudioConnected(true);
+  await assert.rejects(retiredDisconnect, { code: 'AUDIO_REQUEST_RETIRED' });
+  assert.equal((await latestReconnect).microphone, false);
+  lateGate.resolve();
+  await pendingMicrophone;
+  assert.equal(lateAudio.streams[0].audio.readyState, 'ended', 'Reconnect must not revive an older capture permission request');
+  assert.equal(lateAudio.calls.some(call => call[0] === 'publish'), false);
+  await lateAudio.owner.dispose();
+  // Regression: an admitted offline room has offline.window but no account
+  // provider window. The actual facade must observe and disconnect that room,
+  // not return a successful next-join preference or initialize an online page.
+  const facadeMedia = fixture();
+  await facadeMedia.owner.join(admission(), { ...context, isMicOn: true });
+  const facadeRemoteTrack = { enabled: true, readyState: 'live', stop() { this.readyState = 'ended'; } };
+  const facadeRemote = { audio: facadeRemoteTrack, getUserId: () => 'facade-peer', getType: () => 'main',
+    getAudioTrack: () => facadeRemoteTrack, getVideoTrack: () => null,
+    muteAudio() { facadeRemoteTrack.enabled = false; }, unmuteAudio() { facadeRemoteTrack.enabled = true; },
+    close() { facadeRemoteTrack.stop(); } };
+  facadeMedia.clients[0].emit('stream-added', { stream: facadeRemote });
+  await tick();
+  const offline = new OfflineConference({});
+  const viewCalls = [], reports = [], reported = deferred();
+  let invalidState = false, deviceRetirements = 0;
+  offline.active = { closed: false, closing: null,
+    mediaState: { roomJoined: false, connection: 'DISCONNECTED' },
+    control: {
+      getState: () => ({ state: 'joined', conferenceID: 'conf-17', participantID: 'participant-9' }),
+      deviceChanged() { ++deviceRetirements; }, moderationState: () => ({}),
+      async reportLocalDevices(value) { reports.push(value); await reported.promise; }
+    },
+    view: { window: {}, live: () => true, updateModeration() {},
+      async request(operation, params) {
+        viewCalls.push(operation);
+        if (operation === 'state.get') return invalidState ? {} : facadeMedia.owner.snapshot();
+        if (operation === 'audio.setConnected') return facadeMedia.owner.setAudioConnected(params.connected);
+        throw Error('Unexpected offline request: ' + operation);
+      }
+    }
+  };
+  const provider = Object.assign(Object.create(MeetingNativeWeb.prototype), {
+    offline, window: null, ready: null, mediaOwner: {}, ownerEpoch: 0,
+    disposed: false, retiring: false, loggingOut: false,
+    initialize() { throw Error('Audio state observation must not initialize an online provider'); },
+    callPage() { throw Error('An offline-only room must not query an online page'); }
+  });
+  const facadeCalls = [], renderer = Object.assign(new EventEmitter(), { intent: 1, generation: 1, registration: {},
+    async callRegistered(operation, params) {
+      facadeCalls.push(operation);
+      if (operation === 'host.window.info') return { exists: false }; // The reported regression layout.
+      return provider.execute(operation, params);
+    }
+  });
+  const facade = audioFacade(renderer);
+  let facadeSettled = false;
+  const disconnectReply = facade.setDisconnectAudio({ state: true }).then(value => { facadeSettled = true; return value; });
+  await tick();
+  assert.equal(facadeSettled, false, 'The facade must await the actual media/control completion');
+  assert.equal(facadeMedia.owner.snapshot().microphone, false);
+  assert.equal(facadeRemoteTrack.enabled, false);
+  reported.resolve();
+  const disconnectedReply = await disconnectReply;
+  assert.equal(disconnectedReply.result, 0);
+  assert.equal(disconnectedReply.param.active, true);
+  assert.equal(disconnectedReply.param.preferenceOnly, undefined);
+  assert.equal(disconnectedReply.param.sendStopped, true);
+  assert.equal(disconnectedReply.param.receiveStopped, true);
+  assert.deepEqual(facadeCalls, ['state.peek', 'audio.setConnected']);
+  assert.deepEqual(viewCalls, ['state.get', 'audio.setConnected']);
+  assert.equal(deviceRetirements, 1);
+  assert.equal(reports.length, 1);
+  invalidState = true;
+  const unknown = await facade.setDisconnectAudio({ state: false });
+  assert.notEqual(unknown.result, 0, 'An unobserved offline state is not an idle preference success');
+  assert.equal(unknown.param.reason_code, 'OFFLINE_MEDIA_STATE_UNCONFIRMED');
+  assert.equal(facade.disconnectAudio, true);
+  await facadeMedia.owner.dispose();
+  offline.active = null;
+  const cold = await facade.setDisconnectAudio({ state: false });
+  assert.equal(cold.result, 0);
+  assert.equal(cold.param.preferenceOnly, true);
+  assert.equal(cold.param.active, false);
+
+  const invalidAudio = fixture();
+  await assert.rejects(invalidAudio.owner.join(admission(), { ...context, disconnectAudio: 'true' }), { code: 'INVALID_ARGUMENT' });
+  assert.equal(invalidAudio.clients.length, 0);
+  await invalidAudio.owner.dispose();
+
   // Off stops capture synchronously; a newer on revision must recreate ended
   // tracks even when the off revision never reaches the device queue.
   const toggled = fixture();
@@ -225,12 +395,12 @@ async function verify() {
   await denied.owner.dispose();
 
   // Leave during a pending join waits for the genuine operation, then closes it.
-  const lateGate = deferred();
-  const late = fixture({ joinGate: lateGate });
+  const pendingJoinGate = deferred();
+  const late = fixture({ joinGate: pendingJoinGate });
   const lateJoin = late.owner.join(admission(), context);
   const joinRejected = assert.rejects(lateJoin, { code: 'OFFLINE_MEDIA_RETIRED' });
   const retirement = late.owner.leave('cancelled');
-  lateGate.resolve();
+  pendingJoinGate.resolve();
   await joinRejected;
   assert.equal((await retirement).state, 'left');
   assert.equal(late.calls.filter(call => call[0] === 'leave').length, 1);

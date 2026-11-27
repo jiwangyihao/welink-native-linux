@@ -5,7 +5,9 @@ const path = require('path');
 const config = require('./update_config');
 const crypto = require('crypto');
 const { TextDecoder } = require('util');
-const { verifyManifest, assetUrl, revision } = require('./update_manifest');
+const { verifyManifest, assetUrl } = require('./update_manifest');
+const { parseVersion, parseBuild, parseMetadata } = require('./native_product');
+const { assertProfileProduct, productEnvironment } = require('./update_profile_gate');
 const { download } = require('./update_download');
 const { installUpdate } = require('./update_install');
 const { failure } = require('./platform_settings');
@@ -14,7 +16,7 @@ const { failure } = require('./platform_settings');
 function releaseUrl(value, version) {
   // Exact equality also rejects credentials, ports, fragments, queries,
   // percent-encoded paths, alternate hosts and release asset/download URLs.
-  if (revision(version) === null || value !== config.releasePage + version) {
+  if (!parseVersion(version) || value !== config.releasePage + version) {
     throw failure('EPROTO', 'GitHub returned an invalid native release page URL.');
   }
   return value;
@@ -24,11 +26,10 @@ function readBuild(appRoot) {
   let metadata;
   try { metadata = JSON.parse(fs.readFileSync(path.join(appRoot, 'native', 'build.json'), 'utf8')); }
   catch (_) { throw failure('EBUILD', 'The installed native build identity is missing or unreadable.'); }
-  const match = metadata && typeof metadata.build === 'string' && /^hit-native-linux-ia32-(r45\.(?:0|[1-9][0-9]*))$/.exec(metadata.build);
-  if (!match || metadata.platform !== 'linux' || metadata.arch !== 'ia32' || revision(match[1]) === null) {
-    throw failure('EBUILD', 'The installed native build identity is not a supported r45.N Linux build.');
-  }
-  return { build: metadata.build, version: match[1] };
+  let parsed;
+  try { parsed = parseMetadata(metadata, JSON.parse(fs.readFileSync(path.join(appRoot, 'package.json'), 'utf8'))); }
+  catch (error) { throw failure('EBUILD', error.message); }
+  return { build: metadata.build, version: parsed.version };
 }
 
 
@@ -37,6 +38,9 @@ function createNativeUpdater({ electron, appRoot }) {
   async function check({ session, signal }) {
     verified = null;
     const current = readBuild(appRoot);
+    const installed = parseBuild(current.build);
+    const apmPackage = productEnvironment(installed.product);
+    assertProfileProduct({ profile: fs.realpathSync(electron.app.getPath('appData')), product: installed.product, apmPackage });
     const deadline = Date.now() + config.timeoutMs;
     const fetchMetadata = (url, limit) => {
       const timeoutMs = deadline - Date.now();
@@ -46,11 +50,12 @@ function createNativeUpdater({ electron, appRoot }) {
     // Ordinary checks use static release assets, not the rate-limited REST API.
     // The untrusted discovery body supplies only a constrained native tag;
     // canonical tag bytes and their publisher signature remain mandatory.
-    const discovery = await fetchMetadata(config.channelManifest, config.maxManifestBytes);
+    const discovery = await fetchMetadata(installed.product.channelManifest, config.maxManifestBytes);
     let version;
     try { version = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(discovery)).version; }
     catch (_) { throw failure('EPROTO', 'The native update channel returned invalid JSON.'); }
-    if (revision(version) === null) throw failure('EPROTO', 'The native update channel returned an invalid native tag.');
+    const target = parseVersion(version);
+    if (!target || target.product !== installed.product) throw failure('EPROTO', 'The native update channel returned an invalid or cross-product native tag.');
     const bytes = await fetchMetadata(assetUrl(version, 'native-update.json'), config.maxManifestBytes);
     if (!bytes.equals(discovery)) throw failure('EPROTO', 'The native update channel and canonical release manifest differ.');
     const signature = await fetchMetadata(assetUrl(version, 'native-update.sig'), 512);
@@ -59,7 +64,7 @@ function createNativeUpdater({ electron, appRoot }) {
     const checked = verifyManifest(bytes, signature, key, { version, current, checkerSha256, allowCurrent: true });
     const latest = { version, url: releaseUrl(config.releasePage + version, version),
       name: checked.manifest.name || 'Native Linux ' + version, notes: checked.manifest.notes || '' };
-    const status = revision(version) > revision(current.version) ? 'available' : 'current';
+    const status = target.revision > installed.revision ? 'available' : 'current';
     if (status === 'available') verified = { bytes, signature, version, current };
     return { current, latest, status, signed: true };
   }
@@ -80,7 +85,7 @@ function createNativeUpdater({ electron, appRoot }) {
       const detail = current + '\n\n' + policy + (latest ? '\n\n' + (zh ? '已发布原生版本：' : 'Published native version: ') + latest.version + '\n' + latest.name + '\n\n' +
         preview + (preview.length < notes.length ? (zh ? '\n（完整说明请查看发布页面。）' : '\n(See the release page for the complete notes.)') : '') : '');
       const message = result.status === 'available' ? (zh ? '发现新的原生 Linux 版本' : 'A native Linux update is available') :
-        (zh ? '没有比当前版本更新的原生稳定版' : 'No newer native stable release is available');
+        (zh ? '没有比当前版本更新的原生版本' : 'No newer native release is available');
       const answer = await electron.dialog.showMessageBox(window, { type: 'info', title, message, detail,
         buttons: latest ? [zh ? '关闭' : 'Close', zh ? '打开发布页面' : 'Open release page',
           ...(result.status === 'available' && result.signed ? [zh ? '下载、更新并重启' : 'Download, update and restart'] : [])] : [zh ? '关闭' : 'Close'],

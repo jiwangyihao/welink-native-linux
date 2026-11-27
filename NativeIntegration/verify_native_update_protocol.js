@@ -11,6 +11,8 @@ const { EventEmitter } = require('events');
 const { verifyManifest, assetUrl, redirectUrl } = require('./update_manifest');
 const { download } = require('./update_download');
 const { inspectPedestal } = require('./update_readiness');
+const { products, parseBuild, parseVersion, parseMetadata } = require('./native_product');
+const { acquireProfileGate, assertProfileProduct, productEnvironment } = require('./update_profile_gate');
 const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
 const pem = publicKey.export({ type: 'spki', format: 'pem' });
 const context = { version: 'r45.12', current: { build: 'hit-native-linux-ia32-r45.11', version: 'r45.11' }, checkerSha256: 'a'.repeat(64) };
@@ -71,9 +73,47 @@ async function main() {
     'https://user:password@release-assets.githubusercontent.com/file', 'https://release-assets.githubusercontent.com:443/file#fragment'])
     assert.throws(() => redirectUrl(value, initial), { code: 'EPROTO' });
   assert.equal(redirectUrl('https://release-assets.githubusercontent.com/file?token=opaque', initial), 'https://release-assets.githubusercontent.com/file?token=opaque');
-  const channelUrl = require('./update_config').channelManifest;
+  const channelUrl = products.hit.channelManifest;
   assert.equal(redirectUrl(assetUrl(context.version, 'native-update.json'), channelUrl), assetUrl(context.version, 'native-update.json'));
   assert.throws(() => redirectUrl(assetUrl(context.version, 'install_desktop.py'), channelUrl), { code: 'EPROTO' });
+  const ordinary = { version: 'r46.2', current: { build: 'welink-native-linux-ia32-r46.1', version: 'r46.1' }, checkerSha256: context.checkerSha256 };
+  const ordinaryManifest = { ...manifest(), version: ordinary.version, build: 'welink-native-linux-ia32-r46.2',
+    installers: [{ ...manifest().installers[0], base: ordinary.current.build, asset: 'install-r46.2-from-r46.1.py' }] };
+  assert.equal(verify(ordinaryManifest, ordinary).installer.asset, 'install-r46.2-from-r46.1.py');
+  assert.throws(() => verify(ordinaryManifest, { ...ordinary, current: context.current }), { code: 'EPROTO' });
+  assert.throws(() => verify(manifest(), { ...context, current: ordinary.current }), { code: 'EPROTO' });
+  assert.throws(() => verify(ordinaryManifest, { ...ordinary, current: { ...ordinary.current, version: 'r46.0' } }), { code: 'EPROTO' });
+  assert.throws(() => verify({ ...ordinaryManifest, installers: [...ordinaryManifest.installers, ...manifest().installers] }, ordinary), { code: 'EPROTO' });
+  for (const allowCurrent of [false, true]) {
+    assert.throws(() => verify(ordinaryManifest, { ...ordinary, allowCurrent,
+      current: { version: 'r46.3', build: 'welink-native-linux-ia32-r46.3' } }), { code: 'EPROTO' });
+  }
+  assert.throws(() => verify(ordinaryManifest, { ...ordinary, checkerSha256: '0'.repeat(64) }), { code: 'EBASE' });
+  const firstRelease = { ...ordinaryManifest, version: 'r46.0', build: 'welink-native-linux-ia32-r46.0', installers: [] };
+  const firstContext = { version: firstRelease.version, current: { build: firstRelease.build, version: firstRelease.version }, allowCurrent: true };
+  assert.equal(verify(firstRelease, firstContext).installer, null, 'A signed first release can honestly be current');
+  assert.throws(() => verify(firstRelease, { ...firstContext, allowCurrent: false }), { code: 'EPROTO' });
+  assert.throws(() => verify({ ...ordinaryManifest, installers: [] }, ordinary), { code: 'EBASE' });
+  assert.throws(() => verify(firstRelease, { ...firstContext, current: context.current }), { code: 'EPROTO' });
+  assert.equal(parseBuild('hit-native-linux-ia32-r46.2'), null);
+  assert.equal(parseBuild('welink-native-linux-ia32-r45.2'), null);
+  assert.equal(parseVersion('r46.9007199254740992'), null);
+  const vendor = { productName: 'WeLink', version: '7.59.1' };
+  const metadata = { build: 'welink-native-linux-ia32-r46.2', platform: 'linux', arch: 'ia32', product: 'welink',
+    upstream: { product: 'WeLink', version: '7.59.1' } };
+  assert.equal(parseMetadata(metadata, vendor).product, products.welink);
+  for (const change of [{ product: 'hit' }, { upstream: { product: 'HIT APP', version: '7.47.6' } }, { product: undefined }, { upstream: undefined }])
+    assert.throws(() => parseMetadata({ ...metadata, ...change }, vendor), /metadata/);
+  assert.throws(() => parseMetadata(metadata, { productName: 'HIT APP', version: '7.47.6' }), /upstream package/);
+  const hitMetadata = { build: context.current.build, platform: 'linux', arch: 'ia32' };
+  assert.equal(parseMetadata(hitMetadata, { productName: 'HIT APP', version: '7.47.6' }).product, products.hit);
+  assert.throws(() => parseMetadata({ ...hitMetadata, product: 'welink' }, { productName: 'HIT APP', version: '7.47.6' }), /metadata/);
+  const ordinaryAsset = assetUrl('r46.2', 'native-update.json');
+  assert.equal(redirectUrl(ordinaryAsset, products.welink.channelManifest), ordinaryAsset);
+  assert.throws(() => redirectUrl(ordinaryAsset, channelUrl), { code: 'EPROTO' });
+  assert.throws(() => redirectUrl(initial, products.welink.channelManifest), { code: 'EPROTO' });
+  assert.throws(() => redirectUrl(products.welink.channelManifest, channelUrl), { code: 'EPROTO' });
+  assert.throws(() => redirectUrl('https://release-assets.githubusercontent.com/file', 'https://github.com/other/repo/releases/download/r46.2/native-update.json'), { code: 'EPROTO' });
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'welink-signed-download-'));
   const filename = path.join(temporary, 'installer.py');
   const options = { url: assetUrl(context.version, 'install-r45.12-from-r45.11.py'), filename, size: 3,
@@ -101,6 +141,36 @@ async function main() {
     await download({ ...options, net: allowed });
     assert.equal(allowed.inspect.followed, 1);
   } finally { fs.rmSync(temporary, { recursive: true, force: true }); }
+  const profileHome = fs.mkdtempSync(path.join(os.tmpdir(), 'welink-product-profile-'));
+  const environment = { ...process.env };
+  let gate;
+  try {
+    process.env.HOME = profileHome;
+    delete process.env.XDG_CONFIG_HOME;
+    for (const name of ['WELINK_NATIVE_APM_PACKAGE', 'APM_PKG_NAME', 'IS_ACE_ENV']) delete process.env[name];
+    const profile = path.join(profileHome, 'ordinary');
+    gate = acquireProfileGate({ profile, product: products.welink });
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(profile, '.native-product.json'))), { format: 1, product: 'welink', apmPackage: null });
+    assertProfileProduct({ profile, product: products.welink });
+    assert.throws(() => assertProfileProduct({ profile, product: products.hit }), /another product or package/);
+    assert.throws(() => assertProfileProduct({ profile, product: products.welink, apmPackage: products.welink.packageName + '.apm' }), /another product or package/);
+    const legacy = path.join(profileHome, 'legacy');
+    fs.mkdirSync(legacy); fs.writeFileSync(path.join(legacy, 'database'), 'existing-profile');
+    assert.throws(() => assertProfileProduct({ profile: legacy, product: products.hit }), /unmarked existing profile/);
+    fs.writeFileSync(path.join(legacy, '.welink-native-profile'), 'welink-native-profile-v1\n');
+    assertProfileProduct({ profile: legacy, product: products.hit });
+    assert.throws(() => assertProfileProduct({ profile: legacy, product: products.welink, claim: true }), /unmarked existing profile/);
+    assert.throws(() => assertProfileProduct({ profile: path.join(profileHome, '.config', products.hit.packageName), product: products.welink }), /another native product/);
+    process.env.WELINK_NATIVE_APM_PACKAGE = products.hit.packageName + '.apm';
+    process.env.APM_PKG_NAME = process.env.WELINK_NATIVE_APM_PACKAGE; process.env.IS_ACE_ENV = '1';
+    assert.throws(() => productEnvironment(products.welink), /package environment/);
+    assert.equal(productEnvironment(products.hit), products.hit.packageName + '.apm');
+  } finally {
+    if (gate) fs.closeSync(gate.fd);
+    for (const name of Object.keys(process.env)) if (!(name in environment)) delete process.env[name];
+    Object.assign(process.env, environment);
+    fs.rmSync(profileHome, { recursive: true, force: true });
+  }
   const exports = Object.fromEntries(['middleGroundAjax', 'middleGroundPost', 'downloadUpgradeFile', 'cancelDownloadUpgradeFile'].map(name => [name, () => {}]));
   const elements = new Map();
   const scope = { window: { getRoute: () => 'login/LoadingFailed', coreRsHttp: exports, appService: { exitApp() {} } },

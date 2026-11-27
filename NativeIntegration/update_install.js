@@ -9,6 +9,8 @@ const { promisify } = require('util');
 const { download } = require('./update_download');
 const { verifyManifest, assetUrl } = require('./update_manifest');
 const { failure } = require('./platform_settings');
+const { parseMetadata } = require('./native_product');
+const { assertProfileProduct, productEnvironment } = require('./update_profile_gate');
 const run = promisify(execFile);
 
 function processStart(pid) {
@@ -21,9 +23,9 @@ function privateDirectory(directory) {
   if (!info.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o077) || fs.realpathSync(directory) !== directory)
     throw failure('EACCES', 'The native update directory must be private, canonical and user-owned.');
 }
-function desktopId(home, baseImage, profile, apmPackage) {
+function desktopId(home, baseImage, profile, apmPackage, product) {
   const directory = path.join(home, '.local/share/applications');
-  const launcher = path.join(home, '.local/bin/' + (apmPackage ? 'hit-welink-native-apm' : 'hit-welink-native'));
+  const launcher = path.join(home, '.local/bin/' + product.stateName + (apmPackage ? '-apm' : ''));
   const info = fs.lstatSync(launcher);
   const quote = value => /^[A-Za-z0-9_@%+=:,./-]+$/.test(value) ? value : "'" + value.replace(/'/g, "'\"'\"'") + "'";
   if (!info.isFile() || info.uid !== process.getuid() || info.nlink !== 1)
@@ -33,13 +35,13 @@ function desktopId(home, baseImage, profile, apmPackage) {
     throw failure('EINTEGRATION', 'The desktop launcher belongs to another image/profile or was customized. It will not be overwritten.');
   if (apmPackage && !lines.includes('export WELINK_NATIVE_APM_PACKAGE=' + quote(apmPackage)))
     throw failure('EINTEGRATION', 'The installed launcher does not retain the APM context.');
-  for (const id of (apmPackage ? [apmPackage + '.desktop'] : ['cn.edu.hit.welink.native.desktop', 'hit-welink-native.desktop'])) {
+  for (const id of (apmPackage ? [apmPackage + '.desktop'] : product.desktopIds)) {
     const filename = path.join(directory, id);
     try {
       const info = fs.lstatSync(filename);
       if (!info.isFile() || info.uid !== process.getuid()) continue;
       const text = fs.readFileSync(filename, 'utf8');
-      if (text.includes('StartupWMClass=HIT APP') && text.includes('TryExec=' + launcher.replace(/\\/g, '\\\\'))) return id;
+      if (text.includes('StartupWMClass=' + product.vendorProduct) && text.includes('TryExec=' + launcher.replace(/\\/g, '\\\\'))) return id;
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
   throw failure('EINTEGRATION', 'No owned native desktop integration was found. The running app was not changed.');
@@ -66,17 +68,22 @@ async function installUpdate({ electron, appRoot, window, session, verified, ass
   const home = fs.realpathSync(electron.app.getPath('home') || os.homedir());
   const profile = fs.realpathSync(electron.app.getPath('appData'));
   const baseImage = fs.realpathSync(path.join(appRoot, '../..'));
-  const apmPackage = process.env.WELINK_NATIVE_APM_PACKAGE || null;
-  if (apmPackage && (apmPackage !== 'cn.edu.hit.welink.native.apm' ||
-      process.env.IS_ACE_ENV !== '1' || process.env.APM_PKG_NAME !== apmPackage ||
-      !process.env.WELINK_NATIVE_APM_SUPERVISOR_PID))
+  const metadata = JSON.parse(fs.readFileSync(path.join(appRoot, 'native/build.json'), 'utf8'));
+  const identity = parseMetadata(metadata, JSON.parse(fs.readFileSync(path.join(appRoot, 'package.json'), 'utf8')));
+  if (metadata.build !== verified.current.build || identity.version !== verified.current.version)
+    throw failure('EBUILD', 'The running image no longer matches the checked native product/build.');
+  const product = identity.product, apmPackage = productEnvironment(product);
+  assertProfileProduct({ profile, product, apmPackage });
+  if (apmPackage && !process.env.WELINK_NATIVE_APM_SUPERVISOR_PID)
     throw failure('EINTEGRATION', 'APM updates require the package lifetime supervisor inside Amber PM.');
   if (path.join(baseImage, 'resources/app') !== appRoot || fs.realpathSync(electron.app.getPath('exe')) !== path.join(baseImage, 'electron'))
     throw failure('EBUILD', 'The running executable is outside the installed native image.');
   const key = fs.readFileSync(path.join(appRoot, 'native/update_public_key.pem'));
   const checkerSha256 = crypto.createHash('sha256').update(fs.readFileSync(path.join(appRoot, 'native/lib/sqlite_plugin.dll.so'))).digest('hex');
   const selected = verifyManifest(verified.bytes, verified.signature, key, { version: verified.version, current: verified.current, checkerSha256 });
-  const stateRoot = path.join(home, '.local/state/' + (apmPackage ? 'welink-native-apm-updates' : 'welink-native-updates'));
+  const stateName = product.id === 'hit' ? 'welink-native' + (apmPackage ? '-apm' : '') + '-updates' :
+    product.stateName + (apmPackage ? '-apm' : '') + '/updates';
+  const stateRoot = path.join(home, '.local/state', stateName);
   privateDirectory(stateRoot);
   const work = fs.mkdtempSync(path.join(stateRoot, 'transaction-'));
   const controller = new AbortController();
@@ -114,11 +121,12 @@ async function installUpdate({ electron, appRoot, window, session, verified, ass
       autostartFile: (() => {
         const configHome = process.env.XDG_CONFIG_HOME || path.join(home, '.config');
         if (!path.isAbsolute(configHome)) throw failure('EINVAL', 'XDG_CONFIG_HOME must be absolute.');
-        const filename = path.join(configHome, 'autostart', (apmPackage || 'cn.edu.hit.welink.native') + '-' +
+        const filename = path.join(configHome, 'autostart', (apmPackage || product.packageName) + '-' +
           crypto.createHash('sha256').update(profile).digest('hex').slice(0, 16) + '.desktop');
         return fs.existsSync(filename) ? filename : null;
       })(),
-      desktopId: desktopId(home, baseImage, profile, apmPackage), apmPackage, systemd, token: crypto.randomBytes(32).toString('hex') };
+      desktopId: desktopId(home, baseImage, profile, apmPackage, product), apmPackage, product: product.id,
+      systemd, token: crypto.randomBytes(32).toString('hex') };
     fs.writeFileSync(path.join(work, 'request.json'), JSON.stringify(request), { flag: 'wx', mode: 0o600 });
     const command = ['/usr/bin/python3', '-I', path.join(appRoot, 'native/update_supervisor.py'), work];
     const environment = { ...process.env, HOME: home, PATH: '/usr/bin:/bin' };

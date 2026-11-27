@@ -17,6 +17,8 @@ class OfflineConference {
   getState() { return this.active?.control?.getState() || {state:this.active ? 'connecting' : 'idle'}; }
   async join(params, policy, isCurrent) {
     if (this.active) throw fail('OFFLINE_BUSY','An offline meeting is already active');
+    if (params.disconnectAudio !== undefined && typeof params.disconnectAudio !== 'boolean')
+      throw fail('INVALID_ARGUMENT', 'Offline audio disconnection must be boolean');
     const a = this.active = {closed:false, closing:null, control:null, view:null, mediaState:null, receipt:null};
     const current = () => this.active === a && !a.closed && isCurrent();
     const check = () => { if (!current()) throw fail('OFFLINE_RETIRED','The offline session is no longer current'); };
@@ -32,6 +34,7 @@ class OfflineConference {
       if (!params.isOfflineJoin && config.isServerDowngrade !== true) throw fail('OFFLINE_VARIANT_REQUIRED','No current native downgrade or offline invitation');
       const view = a.view = new OfflineMeetingWindow({electron:this.electron,parentWindow:this.parentWindow,
         requestPermission:this.permission, onLeave:() => this.close(a,false).catch(lost), onFailure:lost,
+        disconnectAudio: params.disconnectAudio === true,
         onModeration: (operation, data) => this.moderationOperation(operation, data),
         onRenderSurfaces: async action => {
           check();
@@ -89,7 +92,7 @@ class OfflineConference {
       }
       const result = await control.join({confId:params.confId,random:params.random,idPrefix:params.idPrefix,
         nick_name:params.nick_name,site_url:params.site_url,password:params.password,isOfflineJoin:params.isOfflineJoin===true || params.isOfflineJoin===1,
-        isMicOn:params.isopen_mic===true,isCameraOn:params.isopen_cam===true},
+        isMicOn:params.disconnectAudio !== true && params.isopen_mic===true,isCameraOn:params.isopen_cam===true},
         {isCurrent:current,isServerDowngrade:config.isServerDowngrade===true});
       check(); a.receipt=result;return result;
     } catch (error) {
@@ -102,9 +105,51 @@ class OfflineConference {
     return { ...a?.mediaState, joined:s.state==='joined' && a?.mediaState?.roomJoined===true && a.mediaState.connection==='CONNECTED',
       phase:s.state, conferenceId:s.conferenceID, participantId:s.participantID, source:'native-offline-control'};
   }
+  async peekState() {
+    const a = this.active;
+    if (!a) return { ready: false, joined: false, phase: 'idle', source: 'native-offline-control' };
+    if (a.closed || a.closing) throw fail('OFFLINE_RETIRED', 'The offline media owner is retiring');
+    const before = a.control?.getState();
+    if (!a.view?.live()) {
+      if (before?.state === 'joined') throw fail('OFFLINE_WINDOW_UNAVAILABLE', 'The admitted offline media document is unavailable');
+      return { ready: false, joined: false, phase: before?.state || 'connecting', source: 'native-offline-control' };
+    }
+    const media = await a.view.request('state.get');
+    if (this.active !== a || a.closed || a.closing)
+      throw fail('OFFLINE_RETIRED', 'The offline media owner changed while observing audio');
+    if (typeof media?.roomJoined !== 'boolean' || typeof media.connection !== 'string')
+      throw fail('OFFLINE_MEDIA_STATE_UNCONFIRMED', 'The offline provider did not report its actual media state');
+    a.mediaState = media;
+    const control = a.control?.getState();
+    return { ...media, joined: control?.state === 'joined' && media.roomJoined && media.connection === 'CONNECTED',
+      phase: control?.state || 'connecting', conferenceId: control?.conferenceID, participantId: control?.participantID,
+      source: 'native-offline-control' };
+  }
   setDevice(kind, enabled) {
     if (!this.active?.control || typeof enabled !== 'boolean') return Promise.reject(fail('OFFLINE_NOT_JOINED','No active offline participant'));
     return kind==='microphone' ? this.active.control.setMicrophone(enabled) : this.active.control.setCamera(enabled);
+  }
+  async setAudioConnected(connected, expected = {}) {
+    const a = this.active;
+    if (!a?.control || typeof connected !== 'boolean' || !this.state().joined)
+      throw fail('OFFLINE_NOT_JOINED', 'No active offline audio session');
+    const state = this.state();
+    if (expected.conferenceId !== undefined && String(expected.conferenceId) !== String(state.conferenceId) ||
+        expected.participantId !== undefined && String(expected.participantId) !== String(state.participantId))
+      throw fail('CONFERENCE_CHANGED', 'The audio choice belongs to another offline membership');
+    a.control.deviceChanged();
+    const check = () => {
+      if (this.active !== a || a.closed || a.closing) throw fail('OFFLINE_RETIRED', 'The offline audio owner changed');
+    };
+    const receipt = await a.view.request('audio.setConnected', { connected });
+    check();
+    if (receipt?.configured !== true || receipt.connected !== connected ||
+        !connected && (!receipt.sendStopped || !receipt.receiveStopped))
+      throw fail('AUDIO_CONNECTION_UNCONFIRMED', 'Offline audio state was not confirmed');
+    await a.control.reportLocalDevices(receipt);
+    check();
+    a.view.updateModeration(a.control.moderationState());
+    return receipt;
   }
   async selectDevice(params = {}) {
     const a = this.active, field = { audioinput: 'microphoneId', videoinput: 'cameraId', audiooutput: 'speakerId' }[params.kind];

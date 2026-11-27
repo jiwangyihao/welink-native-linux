@@ -32,6 +32,8 @@ SUITES = {
     "sdk": ("verify_native_capabilities.js", "Offline local SDK policy and original provider consumers; no real meeting or server grants"),
     "audio-output": ("verify_audio_output_electron.js", "Actual Chromium media-sink completion/rejection; no capture or cloud meeting claim"),
     "renderer-files": ("verify_renderer_file_receipts.js", "Real shipped file consumers and native providers; synthetic files, no account or SQLite claim"),
+    "contact-renderer": ("verify_contact_renderer.js", "Real ia32 contact renderer/native ABI with pinned synthetic KMC keys; no account data"),
+    "renderer-repairs": ("verify_renderer_repairs.js", "Actual Chromium clipboard and DOM repair consumers; no signed-in UI claim"),
     "renderer-recovery": ("verify_meeting_renderer_lifetime.js", "Real media-owner crash/navigation recovery; no cloud meeting or login claim"),
     "picker-layout": ("verify_picker_layout.js", "Real sandboxed source picker with delayed viewport, protected selection and cancellation; no account or capture"),
     "native-video-x11": ("meeting_render_surface_verify.js", "Actual native per-stream X11 windows and independent pixel observation of generated MediaStreamTracks"),
@@ -47,6 +49,8 @@ COMPANIONS = (
 )
 PERSON_SHA256 = "88431cd9653ccd539741b555fb0a46b61558b301d4110412b5bc28b5e3ea6cb5"
 SPEECH_SHA256 = "7f7064e26499bebaa63d9b11df96e121c9d68ccd121e6517a71c59af9bc36f0f"
+KMC_STORE_SHA256 = "28e5903c2b7e33ba6907f29f0f544025bab36d5ec286c414044173e4330ebe02"
+KMC_STORE_NAMES = ("kmcStore.dat", "kmcStore_bak.dat")
 PROVIDER_SHA256 = {
     "static/js/main.3ee85ed7.js": "bdd1fbedaf5e4b51e7c7b27ee3c5ea1de5b82178a3ac7331431784127c858f8a",
     "static/js/606.616fb575.chunk.js": "13b2cfc34416cb8aeb240b57f8d4498efa5916a9022bb30bf58dce80b854fa83",
@@ -60,6 +64,8 @@ const scripts = {
   sdk: 'verify_native_capabilities.js',
   'audio-output': 'verify_audio_output_electron.js',
   'renderer-files': 'verify_renderer_file_receipts.js',
+  'contact-renderer': 'verify_contact_renderer.js',
+  'renderer-repairs': 'verify_renderer_repairs.js',
   'renderer-recovery': 'verify_meeting_renderer_lifetime.js',
   'picker-layout': 'verify_picker_layout.js',
   'native-video-x11': 'meeting_render_surface_verify.js',
@@ -84,11 +90,19 @@ if (suite === 'native-video-x11') {
   // Packaged Electron ignores a script pathname in argv; this is its real main.
   process.argv = [process.execPath, path.join(__dirname, scripts[suite]), payload, ...process.argv.slice(1)];
 }
-if (suite === 'renderer-files' || suite === 'renderer-recovery') {
+if (['renderer-files', 'renderer-recovery', 'contact-renderer', 'renderer-repairs'].includes(suite)) {
   process.argv = [process.execPath, path.join(__dirname, scripts[suite]), '--app', payload,
     '--web-assets', process.env.WELINK_TEST_WEBASSETS];
   if (suite === 'renderer-recovery') process.argv.push('--recovery-only');
-  else process.env.WELINK_TEST_ACORN = path.join(__dirname, 'qa-deps/acorn.js');
+  else {
+    process.env.WELINK_TEST_ACORN = path.join(__dirname, 'qa-deps/acorn.js');
+    process.env.WELINK_QA_ACORN = process.env.WELINK_TEST_ACORN;
+  }
+  if (suite === 'contact-renderer') process.argv.push('--kmc-seed', path.join(__dirname, 'qa-fixtures/kmc'));
+  if (suite === 'renderer-repairs') {
+    process.argv.push('--ui');
+    process.env.WELINK_QA_SCREENSHOT = path.join(process.env.WELINK_QA_OUTPUT, 'renderer-repairs.png');
+  }
 }
 if (suite === 'custom-background') {
   app.setPath('userData', path.join(process.env.HOME, 'background-profile'));
@@ -265,7 +279,7 @@ def collect_receipt(suite, directory, work):
         passed = data.get("pass") is True and data.get("supportedTypes") == list(range(14))
     elif suite == "native-video-x11":
         passed = bool(data.get("observations")) and data.get("scope") == "isolated generated MediaStreamTracks; no production meeting"
-    elif suite in ("renderer-files", "renderer-recovery"):
+    elif suite in ("renderer-files", "renderer-recovery", "contact-renderer", "renderer-repairs"):
         passed = data.get("passed") is True
     elif suite == "guest-voice":
         passed = data.get("result") == "passed" and data.get("realDevices") is False and data.get("realAccounts") is False
@@ -319,6 +333,7 @@ def main():
     parser.add_argument("--pulse-root", type=Path, default=Path("/var/tmp/wl-clocked-audio-ihf72kzd/sys"))
     parser.add_argument("--person-fixture", type=Path, default=Path("/tmp/welink-custom-background-qa/astronaut.png"))
     parser.add_argument("--speech-fixture", type=Path, default=Path("/var/tmp/wl-guest-voice-INEgQ4/synthetic.wav"))
+    parser.add_argument("--kmc-seed", type=Path, help="directory containing the pinned verify_kmc.py synthetic stores; required for contact-renderer")
     args = parser.parse_args()
     selected = {name: SUITES[name] for name in dict.fromkeys(args.suite or SUITES)}
     if os.geteuid() != 0:
@@ -339,11 +354,12 @@ def main():
         parser.error("Missing offline host dependencies (nothing is downloaded): " + ", ".join(missing))
     tests = sorted({item[0] for item in selected.values()} | set(COMPANIONS))
     test_sources = {name: source / name for name in tests}
-    for name in ("verify_renderer_file_receipts.js", "verify_meeting_renderer_lifetime.js", "verify_picker_layout.js"):
+    for name in ("verify_renderer_file_receipts.js", "verify_meeting_renderer_lifetime.js", "verify_picker_layout.js",
+                 "verify_contact_renderer.js", "verify_renderer_repairs.js"):
         if name in test_sources:
             test_sources[name] = source.parent / "NativeIntegration" / name
     acorn = Path(subprocess.check_output(["node", "-p", "require.resolve('acorn')"],
-                 cwd=args.source_root, text=True).strip()) if "renderer-files" in selected else None
+                 cwd=args.source_root, text=True).strip()) if set(selected) & {"renderer-files", "contact-renderer", "renderer-repairs"} else None
     required = list(test_sources.values()) + ([acorn] if acorn else []) + [
         image / "electron", image / "chrome-sandbox", image / "resources/app/package.json",
         image / "resources/app/native/build.json", image / "resources/app/native/distribution-sha256.json",
@@ -353,6 +369,12 @@ def main():
         pulse / "usr/bin/pulseaudio", pulse / "usr/lib/pulse-17.0+dfsg1/modules/module-null-sink.so",
         pulse / "usr/lib/pulse-17.0+dfsg1/modules/module-native-protocol-unix.so", www / "index.html",
     ]
+    kmc = None
+    if "contact-renderer" in selected:
+        if args.kmc_seed is None:
+            parser.error("contact-renderer requires --kmc-seed with the pinned synthetic test stores")
+        kmc = args.kmc_seed.resolve(strict=True)
+        required.extend(kmc / name for name in KMC_STORE_NAMES)
     for path in required:
         if not path.is_file():
             parser.error(f"Required retained input or image artifact is absent: {path}")
@@ -361,6 +383,7 @@ def main():
     person_hash = pinned(args.person_fixture, PERSON_SHA256)
     speech_hash = pinned(args.speech_fixture, SPEECH_SHA256)
     provider_hashes = {name: pinned(www / name, value) for name, value in PROVIDER_SHA256.items()}
+    kmc_hashes = {name: pinned(kmc / name, KMC_STORE_SHA256) for name in KMC_STORE_NAMES} if kmc else {}
     nobody = pwd.getpwnam("nobody")
     evidence.mkdir(mode=0o700, parents=True, exist_ok=True)
     evidence.chmod(0o700)
@@ -381,6 +404,9 @@ def main():
         "pulseRoot": str(pulse), "pulseExecutableSha256": digest(pulse / "usr/bin/pulseaudio"),
         "runnerSha256": digest(__file__),
     }
+    if kmc:
+        manifest["kmcFixture"] = {"sha256": kmc_hashes,
+            "provenance": "Original KMC 3 DLL fixture from verify_kmc.py; synthetic test keys only"}
     write_json(evidence / "summary.json", summary)
     with tempfile.TemporaryDirectory(prefix="welink-meeting-qa-", dir="/var/tmp") as temporary:
         work = Path(temporary)
@@ -409,6 +435,16 @@ def main():
         for original, name in ((args.person_fixture, "astronaut.png"), (args.speech_fixture, "synthetic.wav")):
             shutil.copyfile(original, work / "fixtures" / name)
             (work / "fixtures" / name).chmod(0o444)
+        if kmc:
+            seed = work / "testapp/qa-fixtures/kmc"
+            seed.mkdir(parents=True)
+            seed.parent.chmod(0o755)
+            seed.chmod(0o755)
+            for name in KMC_STORE_NAMES:
+                target = seed / name
+                shutil.copyfile(kmc / name, target)
+                target.chmod(0o444)
+                pinned(target, KMC_STORE_SHA256)
         (work / "run-namespace.sh").write_text(NAMESPACE_RUNNER)
         (work / "run-display.sh").write_text(DISPLAY_RUNNER)
         (work / "run-display.sh").chmod(0o644)

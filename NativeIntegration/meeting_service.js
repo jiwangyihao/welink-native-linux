@@ -65,6 +65,7 @@ class LinuxConferenceService {
     this.initializingIntent = -1;
     this.name = '';
     this.joinPreferences = { openMic: false, openCamera: false };
+    this.disconnectAudio = false;
     this.lastFailure = null;
     this.membership = null;
     this.appHandlers = null;
@@ -202,6 +203,8 @@ class LinuxConferenceService {
     this.store.setStore('nativeMeetingMedia', state);
     if (state.joined && this.membership && state.sessionKey === this.membership.sessionKey &&
         String(state.conferenceId) === String(this.membership.conferenceId)) {
+      if (typeof state.audioConnection?.disconnected === 'boolean' && typeof state.audioConnection?.connected === 'boolean')
+        this.disconnectAudio = state.audioConnection.disconnected;
       if (typeof state.screenSharing === 'boolean') this.publishLocalSharing(state.screenSharing);
       const changed = JSON.stringify(this.membership.role) !== JSON.stringify(state.role);
       this.membership = { ...this.membership, role: state.role, connection: state.connection };
@@ -363,7 +366,7 @@ class LinuxConferenceService {
     const pending = (async () => {
       try {
         this.requireSession(intent);
-        await this.bridge.initializeMedia();
+        await this.bridge.initializeMedia({ disconnectAudio: this.disconnectAudio });
         this.requireSession(intent);
         // Preserve the separate Linux shared-audio UI gate. Private cmd1050
         // type 7 is anonymous PNR, not the Mac public SHARE_AUDIO switch.
@@ -424,7 +427,7 @@ class LinuxConferenceService {
     const pending = (async () => {
       try { return await this.bridge.logout(); }
       catch (error) { return this.rejected(error); }
-      finally { this.hasUsgLogin = false; this.confHasInit = false; this.logoutPending = false; }
+      finally { this.hasUsgLogin = false; this.confHasInit = false; this.logoutPending = false; this.disconnectAudio = false; }
     })();
     this.logoutPromise = pending;
     pending.finally(() => { if (this.logoutPromise === pending) this.logoutPromise = null; }).catch(() => {});
@@ -457,7 +460,8 @@ class LinuxConferenceService {
         password: info.conf_pwd === undefined ? '' : String(info.conf_pwd),
         name: info.name === undefined ? this.name : String(info.name),
         openMic: preferences.isOpenMicDe === undefined ? this.joinPreferences.openMic : flag(preferences.isOpenMicDe, 'isOpenMicDe'),
-        openCamera: preferences.isOpenCameraDe === undefined ? this.joinPreferences.openCamera : flag(preferences.isOpenCameraDe, 'isOpenCameraDe')
+        openCamera: preferences.isOpenCameraDe === undefined ? this.joinPreferences.openCamera : flag(preferences.isOpenCameraDe, 'isOpenCameraDe'),
+        disconnectAudio: this.disconnectAudio
       });
       return { result: 0, param: { reason_code: 0, reason: '', state } };
     } catch (error) { return this.rejected(error); }
@@ -485,7 +489,8 @@ class LinuxConferenceService {
         password: chair && typeof chair.password === 'string' ? chair.password : '',
         name: this.name,
         openMic: preferences.isMicOn === undefined ? this.joinPreferences.openMic : preferences.isMicOn,
-        openCamera: preferences.isCameraOn === undefined ? this.joinPreferences.openCamera : preferences.isCameraOn
+        openCamera: preferences.isCameraOn === undefined ? this.joinPreferences.openCamera : preferences.isCameraOn,
+        disconnectAudio: this.disconnectAudio
       });
       return { result: 0, param: { conference, state } };
     } catch (error) {
@@ -519,12 +524,64 @@ class LinuxConferenceService {
     } catch (error) { return this.rejected(error); }
   }
 
-  enterAnonymousConfWithConfId(params) { return this.run('conference.joinAnonymous', params); }
+  enterAnonymousConfWithConfId(params) {
+    return this.run('conference.joinAnonymous', { ...params, disconnectAudio: this.disconnectAudio });
+  }
   addConfAttendee(params) { return this.run('conference.invite', params); }
   changeNativeLangCode(langCode) { return this.run('language.set', { langCode }); }
   async setNoiseReduce({ state }) {
     try { return await this.run('audio.noise.set', { state: flag(state, 'noise reduction') }); }
     catch (error) { return this.rejected(error); }
+  }
+
+  async setDisconnectAudio({ state } = {}) {
+    const { intent, generation, registration } = this.bridge;
+    const check = () => {
+      this.requireSession(intent);
+      if (generation !== this.bridge.generation || registration !== this.bridge.registration)
+        throw operationError('SESSION_CHANGED', 'The audio choice belongs to a retired native owner');
+    };
+    try {
+      const disconnected = flag(state, 'audio disconnection');
+      check();
+      // Before joining this is an explicit device/session preference, not a
+      // receipt claiming that an absent provider has disconnected anything.
+      // Do not initialize a media window just to retain a noAudio choice.
+      let active = false, identity;
+      if (this.bridge.registration) {
+        const current = await this.bridge.callRegistered('state.peek');
+        check();
+        if (typeof current?.joined !== 'boolean')
+          throw operationError('AUDIO_CONNECTION_UNCONFIRMED', 'The current audio state was not observed');
+        // A temporarily disconnected transport is not an idle preference: the
+        // existing room still owns its captures and must return a real receipt.
+        active = current.joined || current.roomJoined === true;
+        if (active) {
+          if (!current.conferenceId || !current.participantId)
+            throw operationError('AUDIO_CONNECTION_UNCONFIRMED', 'The current audio membership is not identified');
+          identity = { conferenceId: String(current.conferenceId), participantId: String(current.participantId),
+            ...(typeof current.sessionKey === 'string' ? { sessionKey: current.sessionKey } : {}) };
+        }
+      }
+      if (!active) {
+        this.disconnectAudio = disconnected;
+        return { result: 0, param: { preferenceOnly: true, active: false, disconnected,
+          scope: 'next-conference-audio-choice', serverPermissionGranted: false, osPermissionGranted: false } };
+      }
+      // Keep a requested denial on failure; subsequent joins must not quietly
+      // reacquire audio after a failed attempt to disconnect the current room.
+      if (disconnected) this.disconnectAudio = true;
+      const actual = await this.bridge.callRegistered('audio.setConnected', { connected: !disconnected, ...identity });
+      check();
+      if (actual?.configured !== true || actual.connected !== !disconnected ||
+          actual.disconnected !== disconnected || actual.active !== true ||
+          actual.serverPermissionGranted !== false || actual.osPermissionGranted !== false ||
+          disconnected && (actual.sendStopped !== true || actual.receiveStopped !== true))
+        throw operationError('AUDIO_CONNECTION_UNCONFIRMED', 'The provider did not confirm both audio directions');
+      this.disconnectAudio = disconnected;
+      if (disconnected) this.joinPreferences.openMic = false;
+      return { result: 0, param: { ...actual, nativeFeature: 13 } };
+    } catch (error) { return this.rejected(error); }
   }
 
   startCtdCall(params) {
@@ -645,10 +702,12 @@ class LinuxConferenceService {
   setUserSavePath() { return this.run('host.paths.configure', { kind: 'recording' }); }
   setPicPath(directory) { return this.run('host.paths.configure', { kind: 'screenshots', directory }); }
 
-  async startCall({ calleeNum, isVideo, userInfo, callRequestId }) {
+  async startCall({ calleeNum, isVideo, userInfo, callRequestId, restriction }) {
     try {
       const receipt = await this.bridge.execute('call.p2p.start', {
-        callee_num: calleeNum, call_type: isVideo ? 1 : 0, user_info: userInfo, callRequestId
+        callee_num: calleeNum, call_type: isVideo ? 1 : 0, user_info: userInfo, callRequestId,
+        ...(restriction === undefined ? {} : { restriction }),
+        disconnectAudio: this.disconnectAudio
       });
       if (receipt?.notify !== 63 || !Number.isInteger(receipt.result))
         throw operationError('CALL_UNCONFIRMED', 'No matching native start-call result');
@@ -884,7 +943,7 @@ class LinuxConferenceService {
   callOtherNumBtnConfigUISdk() { return this.configureUi('callOtherNumBtnConfigUISdk'); }
 
   async newJoinConfByLink(params) {
-    const reply = await this.run('conference.joinLink', params);
+    const reply = await this.run('conference.joinLink', { ...params, disconnectAudio: this.disconnectAudio });
     const param = reply.result === 0 ? { reason_code: 0, reason: '', state: reply.param } : reply.param;
     await this.Pedestal.sendBroadcast('broadcast://private_conference/hwm/notifyCheckAnonymouseJoinConf', param);
     return { ...reply, notify: 102, description: 'OnAnonymousEnterConfByVerifyLinkResult', param };

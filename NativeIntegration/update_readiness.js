@@ -4,6 +4,8 @@ const fs = require('fs');
 const path = require('path');
 const { fileURLToPath } = require('url');
 const { processStart } = require('./update_install');
+const { parseMetadata } = require('./native_product');
+const { assertProfileProduct, productEnvironment } = require('./update_profile_gate');
 const HTTP_EXPORTS = ['middleGroundAjax', 'middleGroundPost', 'downloadUpgradeFile', 'cancelDownloadUpgradeFile'];
 
 // This expression only observes the actual vendor route, service exports and
@@ -53,7 +55,14 @@ function installReadiness({ electron, appRoot, profileRoot, requestExit }) {
     throw new Error('Unsafe native update readiness directory');
   const request = JSON.parse(fs.readFileSync(path.join(directory, 'request.json'), 'utf8'));
   if (request.token !== token || request.profile !== profileRoot) throw new Error('Native update readiness context belongs to another profile');
-  const build = JSON.parse(fs.readFileSync(path.join(appRoot, 'native/build.json'), 'utf8')).build;
+  const metadata = JSON.parse(fs.readFileSync(path.join(appRoot, 'native/build.json'), 'utf8'));
+  const build = metadata.build;
+  const identity = parseMetadata(metadata, JSON.parse(fs.readFileSync(path.join(appRoot, 'package.json'), 'utf8')));
+  if ((request.product === undefined ? 'hit' : request.product) !== identity.product.id)
+    throw new Error('Native update readiness belongs to another product');
+  const apmPackage = productEnvironment(identity.product);
+  if (request.apmPackage !== apmPackage) throw new Error('Native update readiness belongs to another package');
+  assertProfileProduct({ profile: profileRoot, product: identity.product, apmPackage });
   let running = false, disposed = false, sent = false, stable = 0, previous = '', stopping = false;
   let lastObservation = '';
   function observe(value, contents = []) {
@@ -82,7 +91,6 @@ function installReadiness({ electron, appRoot, profileRoot, requestExit }) {
     const disabled = ['no-sandbox', 'disable-namespace-sandbox', 'disable-seccomp-filter-sandbox']
       .some(name => commandLine.hasSwitch(name));
     const sandboxBackend = disabled ? 'disabled' : commandLine.hasSwitch('disable-setuid-sandbox') ? 'namespace' : 'default';
-    const apmPackage = process.env.WELINK_NATIVE_APM_PACKAGE || null;
     const temporary = path.join(directory, 'readiness-' + process.pid + '.tmp');
     fs.writeFileSync(temporary, JSON.stringify({ ...value, token, build, profile: profileRoot, pid: process.pid,
       startTime: processStart(process.pid), apmPackage, sandboxBackend }), { flag: 'wx', mode: 0o600 });
