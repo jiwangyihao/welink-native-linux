@@ -61,6 +61,13 @@ process identity and kernel sandbox state rather than inferring them from startu
 APM has its own launcher, profile and release directory and must remain inside the
 container for warm activation, URLs, autostart and update/restart.
 
+Before extracting converter output, the APM builder translates kernel `0:0`
+whiteouts into empty OCI `.wh.*` files, retaining file deletions and opaque
+directories without requiring device creation during installation. Other special
+files and conflicting marker content are rejected rather than discarded.
+`python3 Packaging/verify_apm_layer.py` checks this archive boundary; actual APM
+installation, layered visibility and nested sandbox acceptance are still required.
+
 First user launch asks for upstream-use authorization and can acquire the fixed
 inputs itself. For lawful offline inputs, run `welink-native-setup` (HIT) or
 `welink-native-standard-setup` (ordinary WeLink) with

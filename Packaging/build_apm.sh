@@ -23,7 +23,7 @@ while (($#)); do
 done
 [[ -n $deb && -n $output ]] || { usage >&2; exit 1; }
 [[ $base =~ ^[a-z0-9][a-z0-9+.-]+$ ]] || fail 'Invalid APM base name'
-for tool in dpkg-deb dpkg-query dpkg python3 fakeroot fuse-overlayfs sudo; do
+for tool in dpkg-deb dpkg-query dpkg python3 fakeroot fuse-overlayfs sudo tar; do
     command -v "$tool" >/dev/null || fail "Required build tool not installed: $tool"
 done
 [[ -x /usr/bin/amber-pm-convert && -x /var/lib/apm/apm/files/ace-run-pkg ]] || fail 'Install Amber PM and its real converter first'
@@ -144,7 +144,12 @@ converted=$work/converted/$basename
 [[ $(dpkg-deb -f "$converted" Package) == "$package" &&
    $(dpkg-deb -f "$converted" Version) == "$version" &&
    $(dpkg-deb -f "$converted" Architecture) == amd64 ]] || fail 'Converter output metadata differs from the APM contract'
-dpkg-deb --raw-extract "$converted" "$work/final"
+# Preserve overlay deletions without asking the APM installer to create devices.
+# Normalize the stream before extraction, so the builder needs no mknod either.
+dpkg-deb --control "$converted" "$work/final/DEBIAN"
+dpkg-deb --fsys-tarfile "$converted" |
+    /usr/bin/python3 -I "$here/apm_layer.py" --core "var/lib/apm/$package/files/core" |
+    tar --extract --preserve-permissions --no-same-owner --file=- --directory="$work/final"
 /usr/bin/python3 -I - "$work/final" "$work/input" "$base_root" "$base" "$native_package" <<'PY'
 import hashlib
 from pathlib import Path, PurePosixPath
