@@ -73,4 +73,9 @@ static const struct entity_command entity_commands[] = {
     {139, &item_model, 'U', NULL, 512, "tup_sqlite_update_emoji_item"},
     {140, &item_model, 'Q', "_emojiinfolist", 5120, "tup_sqlite_query_emoji_item"},
     {155, &contact_model, 'I', NULL, 512, "tup_sqlite_query_userinfo_by_account_from_contact"},
+    {156, &member_model, 'C', NULL, 0, "QueryGroupMemberCount"},
+    {166, &delay_model, 'A', "_delaymessageinfo", 512, "tup_sqlite_add_delay_msg"},
+    {167, &delay_model, 'B', "_delaymessageinfolist", 512, "tup_sqlite_add_delay_msg_list"},
+    {168, &delay_model, 'D', NULL, 512, "tup_sqlite_delete_delay_msg"},
+    {169, &delay_model, 'Q', "_delaymessageinfolist", 512, "tup_sqlite_query_delay_msg"},
 };

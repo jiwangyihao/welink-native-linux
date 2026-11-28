@@ -583,6 +583,15 @@ static int entity_simple_predicate(struct entity_sql *q, const struct entity_mod
     } else if (m == &index_model) {
         if (key == 0) all = 1;
         else if (key == 2) column = "GROUPID";
+    } else if (m == &delay_model) {
+        static const char *const columns[] = {
+            NULL, "AUTOID", "MSGID", "GROUPID", "RECEIVERACCOUNT", "SENDERACCOUNT", "CHATTYPE"
+        };
+        if (key == 0) all = 1;
+        else if (key > 0 && (unsigned)key < G_N_ELEMENTS(columns)) {
+            column = columns[key];
+            numeric = key == 1 || key == 6;
+        }
     }
     if (all) g_string_append_c(q->text, '1');
     else if (!column) return 0;
@@ -1205,6 +1214,66 @@ static void entity_member_intersection_query(struct entity_sql *q, struct json_o
     g_string_append(q->text, ") GROUP BY GROUPID");
 }
 
+/* The ordinary provider returns one sorted, distinct entry per requested text
+ * ID, including groups with no cached members. Flags do not filter this count.
+ * A single indexed join avoids rescanning the member table for every group. */
+static int entity_member_counts(sqlite3 *db, struct json_object *p,
+                                 struct json_object **out, struct json_object **error)
+{
+    struct json_object *ids = native_get(p, "groupIdList");
+    if (!entity_array(ids)) return SQLITE_MISMATCH;
+    struct entity_sql q;
+    entity_sql_init(&q, "WITH requested(groupid) AS (");
+    size_t used = 0;
+    for (size_t i = 0; i < json_object_array_length(ids); ++i) {
+        struct json_object *id = json_object_array_get_idx(ids, i);
+        if (!entity_text(id)) continue;
+        g_string_append(q.text, used++ ? ",(" : "VALUES (");
+        entity_value(&q, id);
+        g_string_append_c(q.text, ')');
+    }
+    if (!used) g_string_append(q.text, "SELECT NULL WHERE 0");
+    g_string_append(q.text,
+        "), requested_groups AS (SELECT DISTINCT groupid FROM requested) "
+        "SELECT g.groupid,COUNT(m.GROUPID) FROM requested_groups g "
+        "LEFT JOIN UniGroupMemberTab m ON m.GROUPID=g.groupid "
+        "GROUP BY g.groupid ORDER BY g.groupid");
+    sqlite3_stmt *s = NULL;
+    int rc = entity_prepare(db, &q, &s, error);
+    struct json_object *rows = NULL;
+    if (rc == SQLITE_OK) {
+        while ((rc = sqlite3_step(s)) == SQLITE_ROW) {
+            struct json_object *row = json_object_new_object();
+            if (!rows) rows = json_object_new_array();
+            if (!row || !rows) {
+                json_object_put(row);
+                rc = SQLITE_NOMEM;
+                break;
+            }
+            json_object_object_add(row, "groupId", json_object_new_string_len(
+                (const char *)sqlite3_column_text(s, 0), sqlite3_column_bytes(s, 0)));
+            json_object_object_add(row, "groupMemberCount", json_object_new_int64(sqlite3_column_int64(s, 1)));
+            if (json_object_array_add(rows, row)) {
+                json_object_put(row);
+                rc = SQLITE_NOMEM;
+                break;
+            }
+        }
+        if (rc == SQLITE_DONE) rc = SQLITE_OK;
+    }
+    entity_status(db, rc, error);
+    int end = entity_status(db, sqlite3_finalize(s), error);
+    if (rc == SQLITE_OK) rc = end;
+    entity_sql_clear(&q);
+    if (rc == SQLITE_OK) {
+        *out = json_object_new_object();
+        if (!*out) rc = SQLITE_NOMEM;
+        else json_object_object_add(*out, "groupMemberCountList", rows);
+    }
+    if (rc != SQLITE_OK) json_object_put(rows);
+    return rc;
+}
+
 static int entity_dispatch_query(sqlite3 *db, const struct entity_command *c,
                                  struct json_object *p, struct json_object **out,
                                  int *result, struct json_object **error)
@@ -1231,7 +1300,8 @@ static int entity_dispatch_query(sqlite3 *db, const struct entity_command *c,
         m = native_get(p, "_matchinfo");
         struct json_object *v = native_get(m, "match_value");
         key = (int)entity_integer(m, "keytype", -1);
-        if (!entity_object(m) || key < 0 || (!entity_text(v) && !entity_array(v)))
+        if (!entity_object(m) || key < 0 ||
+            (model == &delay_model ? !entity_text(v) : !entity_text(v) && !entity_array(v)))
             return SQLITE_MISMATCH;
         entity_select(&q, model);
         valid = entity_simple_predicate(&q, model, key, v, 0);
@@ -1277,7 +1347,8 @@ static int entity_dispatch_delete(sqlite3 *db, const struct entity_command *c,
     struct json_object *m = native_get(p, "_matchinfo");
     struct json_object *v = native_get(m, "match_value");
     int key = (int)entity_integer(m, "keytype", -1);
-    if (!entity_object(m) || key < 0 || (!entity_text(v) && !entity_array(v)))
+    if (!entity_object(m) || key < 0 ||
+        (c->model == &delay_model ? !entity_text(v) : !entity_text(v) && !entity_array(v)))
         return SQLITE_MISMATCH;
     struct entity_sql q;
     entity_sql_init(&q, "DELETE FROM ");
@@ -1313,7 +1384,8 @@ static const char *entity_invalid_reason(const struct entity_command *c, struct 
         if (!entity_object(m)) return "param is not correct!";
         if (!entity_number(native_get(m, "keytype"), 1)) return "keytype is not correct!";
         struct json_object *v = native_get(m, "match_value");
-        if (!entity_text(v) && !entity_array(v)) return "match_value is not correct!";
+        if (c->model == &delay_model ? !entity_text(v) : !entity_text(v) && !entity_array(v))
+            return "match_value is not correct!";
     } else if (c->operation == 'B') {
         if (!entity_array(native_get(p, c->field))) return "param is not correct!";
         const char *key = c->id == 125 ? "listLen" : "_arraylen";
@@ -1360,7 +1432,7 @@ int im_db_entities(struct im_db_context *context, const struct native_request *r
             (id == 33 && !entity_object(native_get(p, "_matchinfo")))) rc = SQLITE_MISMATCH;
         else if (!count && id != 22 && id != 104) result = id == 85 ? -1 : 0;
         else rc = entity_add(db, c->model, rows, (size_t)count, 1,
-                              id != 10 && id != 14 && id != 22 && id != 85, &result, &error);
+                              id != 10 && id != 14 && id != 22 && id != 85 && id != 167, &result, &error);
         break;
     }
     case 'D':
@@ -1414,6 +1486,9 @@ int im_db_entities(struct im_db_context *context, const struct native_request *r
     case 'I':
         rc = entity_userinfo(db, p, &out, &result, &error);
         break;
+    case 'C':
+        rc = entity_member_counts(db, p, &out, &error);
+        break;
     default:
         rc = SQLITE_MISUSE;
         break;
@@ -1422,7 +1497,7 @@ int im_db_entities(struct im_db_context *context, const struct native_request *r
         json_object_put(out);
         if (rc == SQLITE_MISMATCH && !error) {
             result = -1;
-            out = c->operation == 'A' || c->operation == 'G' ? NULL :
+            out = c->operation == 'A' || c->operation == 'G' || c->operation == 'C' ? NULL :
                 entity_reason(entity_invalid_reason(c, p));
         } else {
             result = -rc;

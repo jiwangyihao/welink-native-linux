@@ -726,6 +726,48 @@ static const struct entity_model index_model = {
     index_columns, G_N_ELEMENTS(index_columns)
 };
 
+/* Ordinary 7.59.1 uses user.db, not a history/conversation side table.
+ * The original writer ignores input id and allocates a new AUTOID on replace. */
+static const struct entity_field delay_fields[] = {
+    {"MSGID", "msgId", 's', 0, 1},
+    {"CHATTYPE", "chatType", 'i', 0, 1},
+    {"RECEIVERACCOUNT", "receiverAccount", 's', 0, 1},
+    {"GROUPID", "groupId", 's', 0, 1},
+    {"SENDERACCOUNT", "senderAccount", 's', 0, 1},
+    {"CHATCONTENTTYPE", "chatContentType", 'i', 0, 1},
+    {"CONTENT", "content", 's', 0, 1},
+    {"SOLIDCONTENT", "solidContent", 's', 0, 1},
+    {"SENDTIME", "sendTime", 's', 0, 1},
+    {"STATE", "state", 'i', 0, 1},
+    {"UPDATETIME", "updateTime", 's', 0, 1},
+    {"MSGEXT", "msgExt", 's', 0, 1},
+    {"REMINDERTIME", "reminderTime", 's', 0, 1},
+    {"AUTOID", "id", 'i', 0, 1},
+};
+static const char *const delay_columns[] = {
+    "AUTOID INTEGER PRIMARY KEY AUTOINCREMENT",
+    "MSGID VARCHAR(32) NOT NULL",
+    "CHATTYPE INTEGER",
+    "RECEIVERACCOUNT VARCHAR(32)",
+    "GROUPID VARCHAR(32)",
+    "SENDERACCOUNT VARCHAR(32)",
+    "CHATCONTENTTYPE INTEGER",
+    "CONTENT VARCHAR(2500)",
+    "SOLIDCONTENT VARCHAR(2500)",
+    "SENDTIME VARCHAR(32)",
+    "STATE INTEGER",
+    "UPDATETIME VARCHAR(32)",
+    "MSGEXT VARCHAR(2500)",
+    "REMINDERTIME VARCHAR(32)",
+};
+static const struct entity_model delay_model = {
+    "userdb", "DelayMessageTab", "INSERT OR REPLACE INTO DelayMessageTab(MSGID,CHATTYPE,RECEIVERACCOUNT,GROUPID,SENDERACCOUNT,CHATCONTENTTYPE,CONTENT,SOLIDCONTENT,SENDTIME,STATE,UPDATETIME,MSGEXT,REMINDERTIME) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?);",
+    "CREATE TABLE IF NOT EXISTS DelayMessageTab(AUTOID INTEGER PRIMARY KEY AUTOINCREMENT,MSGID VARCHAR(32) NOT NULL,CHATTYPE INTEGER,RECEIVERACCOUNT VARCHAR(32),GROUPID VARCHAR(32),SENDERACCOUNT VARCHAR(32),CHATCONTENTTYPE INTEGER,CONTENT VARCHAR(2500),SOLIDCONTENT VARCHAR(2500),SENDTIME VARCHAR(32),STATE INTEGER,UPDATETIME VARCHAR(32),MSGEXT VARCHAR(2500),REMINDERTIME VARCHAR(32));",
+    "CREATE UNIQUE INDEX IF NOT EXISTS DELAY_MSG_TAB_UNIQUE_INDEX ON DelayMessageTab(MSGID);",
+    delay_fields, G_N_ELEMENTS(delay_fields), 13,
+    delay_columns, G_N_ELEMENTS(delay_columns)
+};
+
 static const struct entity_model *const entity_models[] = {
     &custom_model,
     &custommem_model,
@@ -743,4 +785,5 @@ static const struct entity_model *const entity_models[] = {
     &emoji_model,
     &item_model,
     &index_model,
+    &delay_model,
 };
