@@ -21,6 +21,7 @@ CFLAGS := --target=i686-linux-gnu --sysroot=$(SYSROOT) --gcc-toolchain=$(SYSROOT
 LDFLAGS := --target=i686-linux-gnu --sysroot=$(SYSROOT) --gcc-toolchain=$(SYSROOT)/usr -shared -pthread -Wl,-z,defs -Wl,--exclude-libs,ALL -Wl,-rpath,'$$ORIGIN/runtime'
 TARGETS := common_utils.dll.so conference_db.dll.so http_with_rs.dll.so sqlite_plugin.dll.so contact_sqlite_plugin.dll.so wk_login.dll.so wk_security.dll.so wk_tup_support.dll.so meeting_adapter.dll.so tup_im_logic_api.so tup_offlinefile_logic_api.so tup_nativetools_logic_api.so tup_sqlite_logic_api.so db_import_export_tools.so welink-import-export-worker welink-voice-worker
 TARGETS += welink-render-surface-worker
+TARGETS += wesearch_fts.dll.so
 objects = $(addprefix $(OBJ)/,$(1:.c=.o))
 COMMON_DB := native_storage.c kmc_compat.c
 IDENTITY := LoginSecurity/login_security_identity.c
@@ -73,6 +74,10 @@ $(OBJ)/LoginSecurity/pedestal_integrity.baseline: force-integrity-baseline $(INT
 $(OUTPUT)/contact_sqlite_plugin.dll.so: $(call objects,Contact/contact_sqlite_plugin.c $(COMMON_DB)) $(CODEC) $(JSON_LIB) | $(OUTPUT)/runtime
 	$(CC) $(LDFLAGS) -o $@ $^ $$($(PKG) --libs glib-2.0 libcrypto) -lm -ldl
 $(OBJ)/Contact/contact_sqlite_plugin.o: EXTRA_CFLAGS += $(shell $(PKG) --cflags glib-2.0)
+
+$(OUTPUT)/wesearch_fts.dll.so: $(call objects,Search/search_fts.c $(COMMON_DB)) $(CODEC) $(JSON_LIB) | $(OUTPUT)/runtime
+	$(CC) $(LDFLAGS) -o $@ $^ $$($(PKG) --libs glib-2.0 libcrypto) -lm -ldl
+$(OBJ)/Search/search_fts.o: EXTRA_CFLAGS += $(shell $(PKG) --cflags glib-2.0)
 
 $(OUTPUT)/wk_login.dll.so: $(call objects,LoginSecurity/wk_login.c $(HTTP) $(IDENTITY)) $(JSON_LIB) | $(OUTPUT)/runtime
 	$(CC) $(LDFLAGS) -o $@ $^ $$($(PKG) --libs libcurl openssl) -ldl

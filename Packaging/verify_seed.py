@@ -42,6 +42,10 @@ class SeedTests(unittest.TestCase):
         self.put(self.image / "resources/app/pedestal/code.js", self.target)
         self.put(self.inputs / "providers/provider.js", b"private provider fixture")
         self.put(self.image / "resources/app/native/vendor/provider.js", b"private provider fixture")
+        self.search_dictionary = b"PRIVATE_SEARCH_DICTIONARY_FIXTURE\x00\xff"
+        self.search_dictionary_name = "resources/app/native/vendor/globalSearch/data/pinyin.txt"
+        self.put(self.inputs / "providers/globalSearch/data/pinyin.txt", self.search_dictionary)
+        self.put(self.image / self.search_dictionary_name, self.search_dictionary)
         self.put(self.image / "resources/app/native/build.json", json.dumps({
             "build": self.product["buildPrefix"] + f"-r{self.product['versionMajor']}.14",
             "platform": "linux", "arch": "ia32", "product": self.PRODUCT,
@@ -76,10 +80,19 @@ class SeedTests(unittest.TestCase):
         installed = self.materialize(seed.load(self.output))
         self.assertEqual((installed / "resources/app/pedestal/code.js").read_bytes(), self.target)
         self.assertEqual((installed / "resources/app/native/vendor/provider.js").read_bytes(), b"private provider fixture")
+        self.assertEqual((installed / self.search_dictionary_name).read_bytes(), self.search_dictionary)
+        self.assertFalse((self.output / "payload" / self.search_dictionary_name).exists())
         self.assertEqual((installed / "resources/app/native/lib/fixture.so").read_bytes(), b"first-party fixture bytes")
         self.assertEqual((installed / "resources/app/native/vendor/management/node_modules/agent-base/LICENSE").read_bytes(), b"MIT license fixture")
         self.assertTrue(os.access(installed / "launch-welink", os.X_OK))
         self.assertEqual((installed / "launch-welink").readlink(), Path("resources/app/native/launch-welink"))
+
+    def test_search_dictionary_requires_private_input(self):
+        manifest = self.package()
+        (self.inputs / "providers/globalSearch/data/pinyin.txt").unlink()
+        self.assertFalse((self.output / "payload" / self.search_dictionary_name).exists())
+        with self.assertRaisesRegex(ValueError, "Missing regular package input"):
+            self.materialize(manifest)
 
     def test_changed_private_base_is_not_accepted(self):
         manifest = self.package()

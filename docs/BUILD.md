@@ -105,7 +105,7 @@ python3 NativeBuild/full_build.py \
   --cache "$PWD/.inputs/full-build-archives" \
   --input-lock NativeBuild/image-inputs.welink.lock.json \
   --overrides-manifest NativeBuild/vendor-overrides.welink.json \
-  --build-id welink-native-linux-ia32-r46.0 \
+  --build-id welink-native-linux-ia32-r46.1 \
   --accept-vendor-terms --jobs 2
 ```
 
@@ -119,11 +119,18 @@ native integrity manifest. The original main process's same-image
 verification is claimed. Package, profile and update identities remain separate
 from HIT.
 
+The same installer payload supplies the hash/size-pinned
+`resources/bin/globalSearch/data/pinyin.txt`. Acquisition stages it at
+`providers/globalSearch/data/pinyin.txt`; assembly keeps it under
+`resources/app/native/vendor/globalSearch/data/pinyin.txt`. This is an unchanged
+private provider input, not first-party source or a literal Debian/APM payload.
+The package recipe requires authorized acquisition to reconstruct it.
+
 Choose the build ID deliberately for the source/release being built. The default `--runtime-mode binary` uses the project's [published custom Electron dependency](https://github.com/jiwangyihao/welink-native-linux/releases/tag/runtime-electron-22.3.26-ia32-v1), verified against `NativeBuild/electron-runtime/runtime-binary.lock.json`. It does **not** claim to compile Chromium. It does compile this checkout's native implementations and genuine FFI addons. The dependency archive contains the open-source runtime and notices, not the commercial client, provider bundle, models, or account data.
 
 The command performs all of these required steps:
 
-1. Hash/size-verify the selected original installer without executing Windows code: extract HIT with `innoextract`, or recover ordinary WeLink's pinned PE archive, ASAR and original module configuration using its explicit input lock.
+1. Hash/size-verify the selected original installer without executing Windows code: extract HIT with `innoextract`, or recover ordinary WeLink's pinned PE archive, ASAR, original module configuration and search dictionary using its explicit input lock.
 2. Acquire the exact HRTC chunk, MediaPipe archive, and original MediaPipe license; verify every required model/WASM/JavaScript asset against the existing manifest.
 3. Acquire the custom runtime archive and verify its source-lock/build-arguments identities; extract it freshly and normalize the distribution's `chrome-sandbox` filename to the assembler's `chrome_sandbox` input. Setuid bits are not imported from archives.
 4. Bootstrap pinned compiler/sysroots, native dependencies, JSON-C and SQLite3MC, FFI source archives/notices, runtime packages, and a fresh locked meeting-management npm tree. No npm lifecycle scripts or package maintainer scripts are run.
@@ -342,5 +349,17 @@ python3 NativeBuild/verify_desktop.py --image "$IMAGE" --output "$ROOT/.work/des
 ```
 
 The renderer/static drivers require the exact assembled vendor files; the desktop driver starts the real application and needs an isolated graphical test session. Do not run it in a user's active profile or treat successful source compilation as its result. The storage oracle generator has explicit `--vendor-root`, `--wine-runtime`, `--cc`, `--bwrap` and `--output-dir` inputs and requires lawfully obtained original Windows DLLs; it is not a normal Linux build prerequisite. Its sandbox-internal `/tmp/work` and `/opt/wine` paths are not workstation cache defaults. No account, message, meeting, provider or live-network acceptance is implied by any build command above.
+
+For an ordinary WeLink image, the search contract regression uses the genuine
+ia32 FFI and native encrypted storage with new synthetic profiles. It does not
+log in or access a real account. Use the same bundled library path as the image
+launcher:
+
+```sh
+ELECTRON_RUN_AS_NODE=1 LD_LIBRARY_PATH="$IMAGE:$IMAGE/resources/app/native/lib/runtime" "$IMAGE/electron" Search/verify_search.js --app "$IMAGE/resources/app"
+```
+
+Passing this check does not replace real contact-search, message, file or meeting
+acceptance in the application.
 
 The separate first-convolution numerical oracle requires `--sdk-root /absolute/path/to/pinned/HwmSdk`; its original DLL/model inputs are private and are hash-checked before use. The HTTP bridge's isolated loopback verifier requires an explicit `--electron /absolute/path/to/custom/ia32/electron` alongside `--library` and `--ffi`. Neither verifier falls back to a workstation-specific vendor/runtime directory.

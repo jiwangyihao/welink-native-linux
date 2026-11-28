@@ -553,7 +553,7 @@ async function imCases(directory) {
           releaseSqliteDBHandler(arg) { trace.push(['releaseDB', arg.info]); },
           initSQLitePrivateDB(arg) {
             trace.push(['initDB', arg.account]);
-            if (!holdDb) return Promise.resolve();
+            if (!holdDb) return Promise.resolve({ result: 0 });
             return new Promise(resolve => dbWaiters.push(resolve));
           }
         }),
@@ -618,14 +618,31 @@ async function imCases(directory) {
   const pLogin = h2.Ve({ login_status: 2, isUserLogined: true, loginIntent: 1, uuid: 'u@t1', tenantid: 't1',
     middle_ground_token: 'tok-stale', middle_ground_onebox_cookie: 'ck-stale' });
   assert.equal(h2.dbWaiters.length, 1);
+  if (ordinary) assert.equal(h2.trace.some(([kind]) => kind === 'avatarInit'), false,
+    'Account data must not initialize before the private database is ready');
   await h2.Ve({ login_status: 0, isUserLogined: false, loginIntent: 0, uuid: '', tenantid: 't1',
     middle_ground_token: '', middle_ground_onebox_cookie: '' });
-  h2.dbWaiters.shift()();
+  h2.dbWaiters.shift()({ result: 0 });
   await pLogin;
   assert.equal(h2.trace.some(([k]) => k === 'Be'), false, 'Superseded login must not invoke Be after logout');
   assert.equal(h2.trace.some(([k]) => k === 'He'), false, 'Superseded login must not invoke He after logout');
   assert.equal(h2.trace.some(([k, st]) => k === 'blueImLogin' && st === 2), false,
     'Superseded login must not invoke blueImLogin(2) after logout');
+  if (ordinary) {
+    const failed = veHarness();
+    const previousLogin = { ...failed.imState.loginConfig };
+    failed.setHoldDb(true);
+    const pending = failed.Ve({ login_status: 2, isUserLogined: true, loginIntent: 1,
+      uuid: 'u@t1', tenantid: 't1', middle_ground_token: 'unpublished-token',
+      middle_ground_onebox_cookie: 'unpublished-cookie' });
+    const rejection = assert.rejects(pending);
+    failed.dbWaiters.shift()({ result: -14 });
+    await rejection;
+    assert.deepEqual(failed.imState.loginConfig, previousLogin,
+      'Failed private initialization must not publish an initialized IM session');
+    assert.equal(failed.trace.some(([kind]) => kind === 'avatarInit'), false);
+    assert.equal(failed.trace.some(([kind]) => kind === 'Be' || kind === 'He'), false);
+  }
   ok();
 }
 async function avatarCases(relative) {

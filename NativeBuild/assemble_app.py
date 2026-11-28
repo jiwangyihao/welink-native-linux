@@ -42,6 +42,7 @@ NATIVE_LIBRARIES = {
     "tup_nativetools_logic_api.so": ("NativeToolsInitService", "NativeToolsDispatchCallbacks"),
     "tup_sqlite_logic_api.so": ("InitSqliteService", "SqliteServiceDispatchCallbacks"),
     "db_import_export_tools.so": ("CallBack", "Startup", "Shutdown", "ImportExportDispatchCallbacks"),
+    "wesearch_fts.dll.so": ("init_fts", "build_fts_index", "query_fts_index", "search_fts_error", "search_fts_shutdown"),
 }
 NATIVE_EXECUTABLES = ("welink-import-export-worker", "welink-voice-worker", "welink-render-surface-worker")
 NATIVE_HELPERS = (
@@ -53,6 +54,7 @@ NATIVE_HELPERS = (
     "update_readiness.js", "update_progress.html", "update_progress.js", "update_progress_preload.js",
     "update_profile_gate.js", "update_public_key.pem",
     "im_adapter.js", "im_adapter_files.js", "im_adapter_forward.js", "im_adapter_main.js", "im_readiness.js",
+    "search_adapter.js",
     "meeting_main.js", "meeting_menu.js", "meeting_renderer.js", "meeting_service.js",
     "meeting_render_host.js", "meeting_render_notes.js",
     "meeting_render_surface_host.js", "meeting_custom_background_menu.js",
@@ -1524,6 +1526,8 @@ def prepare(args):
                  args.provider_inputs / "hrtc-12.eb3d2838.js",
                  args.provider_inputs / "custom-background/integrity.json",
                  args.provider_inputs / "custom-background/LICENSE"]
+    if product["id"] == "welink":
+        required.append(args.provider_inputs / "globalSearch/data/pinyin.txt")
     required += [Path(__file__).resolve().parent / "electron-runtime/licenses" / name
                  for name in ("sqlite3mc-1.4.6-LICENSE", "sqlite3mc-1.4.6.json")]
     missing = [str(path) for path in required if not path.is_file()]
@@ -1558,6 +1562,11 @@ def prepare(args):
     require(digest(offline_sdk) == "ac223517d8cd516c2113181a5035093c9f30680380a61c518d08e79fd6c535f4",
             "Unexpected offline HRTC bundle")
     copy_file(offline_sdk, app / "native/vendor" / offline_sdk.name, args.provider_inputs)
+    if product["id"] == "welink":
+        dictionary = args.provider_inputs / "globalSearch/data/pinyin.txt"
+        require(digest(dictionary) == "6740bc6cf88cbd3b58a03155b8ccab5214b587f3d4a6ee2acad574ac95733693",
+                "Unexpected original search dictionary")
+        copy_file(dictionary, app / "native/vendor/globalSearch/data/pinyin.txt", args.provider_inputs)
     background = args.provider_inputs / "custom-background"
     manifest = background / "integrity.json"
     require(digest(manifest) == "96ee5943a35ab3888fcf75ac84ab239ada21d9e6705cf4134122aa3dba1f691e",

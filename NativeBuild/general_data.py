@@ -297,12 +297,15 @@ def install_im(app, require):
              't.clearPspingImLoginTiming=()=>{d&&(clearTimeout(d),d=void 0)}')
     p.change('async function st(e){if(!e)return;',
              'let nativeLoginSequence=0;async function st(e){if(!e)return;const sequence=++nativeLoginSequence;')
-    p.change('}if(tt.info(`loginStateChange $imState()', '}tt.info(`loginStateChange $imState()')
+    p.change('}if(tt.info(`loginStateChange $imState()',
+             '}if(e.login_status===G.AccessStatus.LoginSuccess){'
+             'const nativeDbResult=await be.default.getDB().initSQLitePrivateDB({account:e.uuid,info:"imDBInit"});'
+             'if(sequence!==nativeLoginSequence)return;'
+             'if(nativeDbResult.result!==0)throw new Error("IM private database initialization failed: "+nativeDbResult.result);'
+             '}tt.info(`loginStateChange $imState()')
     p.change(',await be.default.getDB().initSQLitePrivateDB({account:e.uuid,info:"imDBInit"}),'
              'e.login_status===G.AccessStatus.LoginSuccess&&window.Pedestal.callMethod(',
-             ';if(e.login_status===G.AccessStatus.LoginSuccess){'
-             'await be.default.getDB().initSQLitePrivateDB({account:e.uuid,info:"imDBInit"});'
-             'if(sequence!==nativeLoginSequence)return;window.Pedestal.callMethod(')
+             ';if(e.login_status===G.AccessStatus.LoginSuccess){window.Pedestal.callMethod(')
     p.change('at(e.middle_ground_token),it(e.middle_ground_onebox_cookie),window.dispatchEvent(new Event("umServerNotLogin")),(0,w.blueImLogin)(e),n!==e.login_status)',
              'at(e.middle_ground_token),it(e.middle_ground_onebox_cookie)}'
              'window.dispatchEvent(new Event("umServerNotLogin"));(0,w.blueImLogin)(e);if(n!==e.login_status)')
@@ -517,6 +520,16 @@ def install_contact(app, require):
     p.save()
 
 
+def install_search(app, require):
+    # The addon is imported before render, even when local FTS is disabled.
+    # Bind the Linux provider without changing feature gates or show handlers.
+    p = Patch(app, "plugin/globalSearch/dist/js/app.js", require)
+    p.change('r=o.resolve(i,"./searchAdapter.node");var c=window.require(r)',
+             'r=process.platform==="linux"?o.join(process.resourcesPath,"app/native/search_adapter")'
+             ':o.resolve(i,"./searchAdapter.node");var c=window.require(r)')
+    p.save()
+
+
 # Exact suit-ui expression, including relationships between the selected nodes.
 THEME = re.compile(
     r'"win32"===process\.platform,([a-zA-Z_$][\w$]*)=([a-zA-Z_$][\w$]*)\?"\.suit-head-win":"\.suit-head-mac",'
@@ -560,4 +573,5 @@ def install(app, require):
     """Run after prepared platform overrides and the core/conference installers."""
     install_im(app, require)
     install_contact(app, require)
+    install_search(app, require)
     install_repairs(app, require)

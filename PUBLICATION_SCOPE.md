@@ -31,7 +31,7 @@ The existing image assembler copies real license/notice texts for included open-
 
 The optional custom Electron runtime archive is an open-source build dependency with its original license/notice files, exact archive hash, source pins and corresponding port patches. It contains no commercial client, user profile or provider/model input. Using this archive is distinct from rebuilding Chromium from source; both paths must be documented honestly.
 
-Commercial meeting-provider assets and models are not made open-source merely because an adapter can load them. The corresponding first-party adapter/source is public; builders must obtain permissible original inputs separately where required.
+Commercial provider assets and models, including the original search/pinyin dictionary, are not made open-source merely because an adapter can load them. The corresponding first-party adapter/source is public; builders must obtain permissible original inputs separately where required.
 
 ## Public release assets
 

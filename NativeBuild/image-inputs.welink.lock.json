@@ -19,6 +19,11 @@
       "sha256": "0e072a80418ebb680ed1150e9b4ac86b79fdd14ffa799f263f394caeefb84950",
       "size": 201213635
     },
+    "searchDictionary": {
+      "path": "resources/bin/globalSearch/data/pinyin.txt",
+      "sha256": "6740bc6cf88cbd3b58a03155b8ccab5214b587f3d4a6ee2acad574ac95733693",
+      "size": 971689
+    },
     "offlineRoutes": {
       "resource": {
         "path": ".rsrc/ZIPRES/107",

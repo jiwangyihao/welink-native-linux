@@ -17,6 +17,7 @@ const SDK = Object.freeze({
   // Only the service callback escapes its call. Gab SQL callbacks complete
   // synchronously; pinning every per-call pointer would leak one closure/request.
   contact_sqlite_plugin: { file: 'contact_sqlite_plugin.dll.so', callbacks: ['SqliteServiceStartup'], start: 'SqliteServiceStartup', stop: 'ContactPluginShutdown', pump: 'ContactPluginDispatchCallbacks' },
+  wesearch_fts: { file: 'wesearch_fts.dll.so', callbacks: [], start: 'init_fts', stop: 'search_fts_shutdown' },
   wk_login: { file: 'wk_login.dll.so', callbacks: ['welink_login_init'], start: 'welink_login_init', stop: 'welink_login_shutdown', pump: 'welink_login_dispatch' },
   wk_security: { file: 'wk_security.dll.so', callbacks: ['welink_security_init'], start: 'welink_security_init', stop: 'welink_security_shutdown', pump: 'welink_security_dispatch' },
   wk_tup_support: { file: 'wk_tup_support.dll.so', callbacks: ['tup_support_init'], start: 'tup_support_init', stop: 'tup_support_shutdown', pump: 'tup_support_dispatch' },

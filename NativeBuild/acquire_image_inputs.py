@@ -130,7 +130,7 @@ def extract_module_config(source, record, output):
         raise ValueError("Original module configuration has no view registry")
 
 
-def prepare_vendor(archive, record, output, extractor):
+def prepare_vendor(archive, record, output, extractor, providers):
     # The whole immutable installer, not a few override hashes, is the trust root.
     check_record(archive, record)
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".vendor-") as temporary:
@@ -149,6 +149,9 @@ def prepare_vendor(archive, record, output, extractor):
             extract_locked_member(extractor, payload, record["app"], asar, "7z")
             app = root / "app"
             extract_asar(asar, app)
+            dictionary = providers / "globalSearch/data/pinyin.txt"
+            dictionary.parent.mkdir(parents=True, exist_ok=True)
+            extract_locked_member(extractor, payload, record["searchDictionary"], dictionary, "7z")
             # The ordinary installer keeps this required native configuration
             # outside ASAR; materialize it at the native image's existing path.
             routes = record["offlineRoutes"]
@@ -200,9 +203,9 @@ def prepare_image_inputs(args):
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".image-inputs-") as temporary:
         staging = Path(temporary) / "inputs"
         staging.mkdir(mode=0o700)
-        prepare_vendor(vendor, lock["vendor"], staging / "vendor-app", extractor)
         providers = staging / "providers"
         providers.mkdir()
+        prepare_vendor(vendor, lock["vendor"], staging / "vendor-app", extractor, providers)
         shutil.copyfile(hrtc, providers / lock["hrtc"]["archive"])
         model_root = providers / "custom-background"
         extract(background, model_root, background_root)
