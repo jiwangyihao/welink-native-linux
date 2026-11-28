@@ -588,7 +588,9 @@ static int entity_simple_predicate(struct entity_sql *q, const struct entity_mod
             NULL, "AUTOID", "MSGID", "GROUPID", "RECEIVERACCOUNT", "SENDERACCOUNT", "CHATTYPE"
         };
         if (key == 0) all = 1;
-        else if (key > 0 && (unsigned)key < G_N_ELEMENTS(columns)) {
+        /* Ordinary deletion supports only ALL/AUTOID/MSGID. Its other query
+         * selectors return false without deleting; reject them, never broaden. */
+        else if (key > 0 && (unsigned)key < G_N_ELEMENTS(columns) && (!deleting || key <= 2)) {
             column = columns[key];
             numeric = key == 1 || key == 6;
         }

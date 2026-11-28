@@ -12,10 +12,12 @@ Uses the existing isolated harness, a copied synthetic KMC seed, and new databas
 No live profile, network, implicit build, SQL write shortcut, or frontend mock.
 Contracts were observed through ordinary 7.59.1 tup_sqlite_logic_api.dll: 156
 returns sorted/distinct requested IDs including zero counts; 166 ignores input id;
-167 preserves input order; 168 takes scalar matches; 169 returns null/result=0
-when empty and at most 512 rows/result=1 otherwise. DelayMessageTab and its unique
-MSGID index belong to user.db. Native readiness/SQL errors must remain errors,
-not the original provider's misleading empty successes before private init.
+167 preserves input order; 168 deletes only scalar ALL/AUTOID/MSGID matches;
+169 accepts selectors 0–6 and returns null/result=0 when empty and at most 512
+rows/result=1 otherwise. DelayMessageTab and its unique MSGID index belong to
+user.db. Native readiness/SQL errors must remain errors, not the original
+provider's misleading empty successes before private init. Unsupported deletion
+selectors must reject without removing matching or nonmatching sentinel rows.
 """
 from __future__ import annotations
 
@@ -189,16 +191,30 @@ def reopen_and_delete(h: Harness, fixture: Fixture, groups: list, rows: list) ->
     script.delays(0, "", [rows[0]])
     script.rpc(168, match(1, str(rows[0]["id"])))
     script.delays(0, "", [])
-    for key, value in ((3, "group"), (4, "receiver"), (5, "sender"), (6, "2")):
-        row = delay(f"delete-{key}", groupId="group", receiverAccount="receiver", senderAccount="sender", chatType=2)
-        script.rpc(166, {"_delaymessageinfo": row}, "inserted_id")
-        script.rpc(168, match(key, value))
+    for index, (key, field, value, other) in enumerate((
+        (3, "groupId", "group", "other-group"),
+        (4, "receiverAccount", "receiver", "other-receiver"),
+        (5, "senderAccount", "sender", "other-sender"),
+        (6, "chatType", 2, 1),
+    )):
+        base = {"groupId": "group", "receiverAccount": "receiver", "senderAccount": "sender", "chatType": 2}
+        matching = delay(f"delete-{key}", id=4 + index * 2, **{**base, field: value})
+        sentinel = delay(f"survive-{key}", id=5 + index * 2, **{**base, field: other})
+        script.rpc(167, {"_delaymessageinfolist": [matching, sentinel], "_arraylen": 2})
+        script.delays(0, "", [matching, sentinel])
+        # The original returns false and keeps both rows. Native rejects this
+        # unsupported mutation explicitly; it must not infer support from query.
+        script.error(168, match(key, str(value)), -1, ["_delaymessageinfolist"])
+        script.delays(0, "", [matching, sentinel])
+        script.rpc(168, match(2, matching["msgId"]))
+        script.delays(0, "", [sentinel])
+        script.rpc(168, match(2, sentinel["msgId"]))
         script.delays(0, "", [])
     script.rpc(168, match(2, "nonexistent"))
     # 167 must preserve sequence even when caller IDs are mixed positive/negative.
     bulk = [{"msgId": f"cap-{i:04d}", "id": 10000 if i % 2 else -1} for i in range(620)]
     script.rpc(167, {"_delaymessageinfolist": bulk, "_arraylen": len(bulk)})
-    script.delays(0, "", [delay(f"cap-{i:04d}", id=i + 8) for i in range(512)])
+    script.delays(0, "", [delay(f"cap-{i:04d}", id=i + 12) for i in range(512)])
     script.rpc(168, match(0))
     script.delays(0, "", [])
     script.rpc(128, {}, 0)
