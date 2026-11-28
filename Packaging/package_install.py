@@ -164,8 +164,7 @@ def activate(home, profile, launcher, image, apm, previous, product):
         if profile.exists():
             if not profile.is_dir() or profile.stat().st_uid != os.getuid() or profile.stat().st_mode & 0o077:
                 raise RuntimeError("已有资料目录不是私有的原生资料目录。")
-            if (profile / ".welink-native-profile").read_text().strip() != "welink-native-profile-v1":
-                raise RuntimeError("拒绝导入非原生资料。")
+            assert_profile_product(profile, product, apm or None, home=home)
             backup_root = profile.parent / "package-backups"
             backup_root.mkdir(mode=0o700, exist_ok=True)
             supervisor.private(backup_root)

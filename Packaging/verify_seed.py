@@ -272,7 +272,6 @@ console.log(JSON.stringify({ filename: settings.filename, enabled: settings.get(
         self.install = self.home / ".local/opt" / name if apm else self.home / ".local/opt"
         self.profile = self.home / ".local/share" / name / "profile"
         self.profile.mkdir(parents=True, mode=0o700)
-        self.put(self.profile / ".welink-native-profile", b"welink-native-profile-v1\n")
         self.put(self.profile / ".native-product.json", json.dumps({"format": 1, "product": product, "apmPackage": self.apm or None}).encode())
         self.put(self.profile / "sentinel", b"existing profile state\n")
         self.launcher = self.home / ".local/bin" / name
@@ -336,7 +335,7 @@ temporary.replace(receipt)
         for path, content in retained.items():
             self.put(path, content)
         self.retained = {path: self.snapshot(path) for path in (*retained, self.profile / "sentinel",
-                                                              self.profile / ".welink-native-profile")}
+                                                              self.profile / ".native-product.json")}
         paths = [self.launcher, self.desktop] + ([] if absent else [self.autostart])
         self.before = {path: self.snapshot(path) for path in paths}
 

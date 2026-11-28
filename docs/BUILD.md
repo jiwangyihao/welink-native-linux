@@ -81,6 +81,12 @@ the user's application images. Existing running sessions are not terminated by
 package installation or activation. A currently running application must exit
 normally before the package bootstrap can switch its per-user desktop entry.
 
+Activation revalidates `.native-product.json` under the exclusive profile gate
+before backing up data or changing desktop entries. A valid current native
+profile does not require the legacy `.welink-native-profile` marker; legacy
+ownership evidence is handled by the shared product validator. Do not create
+marker files manually to bypass an identity failure.
+
 ## One-command complete image build
 
 Read the [HIT application distribution page](https://app.hit.edu.cn/) and the applicable Huawei/provider terms first. `--accept-vendor-terms` is your explicit confirmation of authorization to obtain and use those inputs, **not** a license grant or a redistribution permission.
