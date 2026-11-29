@@ -283,6 +283,92 @@ async function ordinaryAdmissionCases(common, entry) {
   }
 }
 
+async function ordinaryUnreadCases(recent) {
+  const source = '(' + recent.function('nn') + ')';
+  function harness(response) {
+    const state = { session: { current: { rcId: 'active' }, map: {
+      active: { rcId: 'active', rcType: 0, unReadCount: 0, isMarkUnread: false },
+      fresh: { rcId: 'fresh', rcType: 0, unReadCount: 0, isMarkUnread: false },
+      kept: { rcId: 'kept', rcType: 0, unReadCount: 1, isMarkUnread: true },
+      cleared: { rcId: 'cleared', rcType: 0, unReadCount: 4, isMarkUnread: false }
+    } } };
+    const writes = [], windows = [], updates = [], log = logger();
+    const update = rows => {
+      for (const row of rows) state.session.map[row.rcId] = clone(row);
+      updates.push(...clone(rows));
+    };
+    const sync = run(source, {
+      W: { UT_CORE_INTERFACE: { IM_PC_QUERY_UNREAD_MSG: { eventId: 'unread-fixture' } } },
+      R: { default: () => 1700000000000 }, ct: { changeCoreRequestUtMap() {} },
+      k: { CORE_REQUEST_STATUS: { START: 0, END: 1 },
+        IDefine: { CHATTYPE: { OFFICIAL_ACCOUNT: 99, EMAIL_NOTIFY: 98 } } },
+      ae: { async QueryUnReadMsg() { if (response instanceof Error) throw response; return clone(response); } },
+      N: { default: value => value.map }, O: { default: value => value.forEach },
+      M: { default: value => value.includes }, u: { default: value => value.find },
+      I: { default: Array.from }, d: { default: Array.isArray },
+      j: { $imState: () => state }, Se: { default: () => ({ isExist: () => true }) },
+      ke: { groupAssistantRcId: 'group-assistant', AIAssistantRcId: 'ai-assistant' },
+      Et: log, window: { isRedblue: false }, Ut() {},
+      _e: { updateWindowRedux(id, action) { windows.push([id, clone(action)]); } },
+      Me: { batchAddOrUpdateSession: update }, Ne: { batchUpdateSession: update },
+      be: { default: { getDB: () => ({ bulkPutRecent(rows) { writes.push(...clone(rows)); } }) } }
+    });
+    return { state, writes, windows, updates, sync };
+  }
+  const ordinaryUnread = [{ senderAccount: 'fresh', unReadTotal: 3, minMsgId: '10', maxMsgId: '12' }];
+  const legacyResponse = { result: 0, unReadChat: ordinaryUnread };
+  const legacy = harness(legacyResponse), counts = await legacy.sync();
+  assert.equal(legacy.state.session.map.fresh.unReadCount, 3);
+  assert.equal(legacy.state.session.map.fresh.maxMsgId, '12');
+  assert.equal(legacy.state.session.map.kept.isMarkUnread, true);
+  assert.equal(legacy.state.session.map.kept.unReadCount, 1);
+  assert.equal(legacy.state.session.map.cleared.unReadCount, 0);
+  assert.equal(legacy.writes.find(row => row.rcId === 'kept').isMarkUnread, true);
+  assert.equal(legacy.windows.find(([id]) => id === 'kept')[1].payload.isMarkUnread, true);
+  assert.deepEqual(clone(counts.unReadCountMap), { fresh: 3 });
+  assert.equal(Object.hasOwn(legacyResponse, 'markedUnReadChat'), false);
+
+  const emptyLegacy = harness({ result: 0, unReadChat: [] });
+  await emptyLegacy.sync();
+  assert.equal(emptyLegacy.state.session.map.kept.unReadCount, 1);
+  assert.equal(emptyLegacy.state.session.map.kept.isMarkUnread, true);
+  assert.equal(emptyLegacy.state.session.map.cleared.unReadCount, 0);
+
+  const markedWithMessages = harness({ result: 0, unReadChat: [
+    { senderAccount: 'kept', unReadTotal: 5, minMsgId: '20', maxMsgId: '24' }
+  ] });
+  await markedWithMessages.sync();
+  assert.equal(markedWithMessages.state.session.map.kept.unReadCount, 5);
+  assert.equal(markedWithMessages.state.session.map.kept.isMarkUnread, true);
+
+  const authoritativeEmpty = harness({ result: 0, unReadChat: ordinaryUnread, markedUnReadChat: [] });
+  await authoritativeEmpty.sync();
+  assert.equal(authoritativeEmpty.state.session.map.kept.unReadCount, 0);
+  assert.equal(authoritativeEmpty.state.session.map.kept.isMarkUnread, false);
+  const authoritativeMarked = harness({ result: 0, unReadChat: ordinaryUnread,
+    markedUnReadChat: [{ rcType: 0, targetAccount: 'kept' }] });
+  await authoritativeMarked.sync();
+  assert.equal(authoritativeMarked.state.session.map.kept.unReadCount, 1);
+  assert.equal(authoritativeMarked.state.session.map.kept.isMarkUnread, true);
+
+  for (const response of [
+    { result: 503, unReadChat: [], markedUnReadChat: [] },
+    { result: 0 }, { result: 0, unReadChat: null },
+    { result: 0, unReadChat: ordinaryUnread, markedUnReadChat: null },
+    { result: 0, unReadChat: ordinaryUnread, markedUnReadChat: {} }
+  ]) {
+    const failed = harness(response), before = clone(failed.state);
+    await assert.rejects(failed.sync, /Unread synchronization response unavailable|Invalid manual unread marker collection/);
+    assert.deepEqual(failed.state, before);
+    assert.deepEqual(failed.writes, []);
+    assert.deepEqual(failed.windows, []);
+  }
+  const failure = new Error('unread-transport-failure'), rejected = harness(failure);
+  await assert.rejects(rejected.sync, error => error === failure);
+  assert.deepEqual(rejected.writes, []);
+  ok();
+}
+
 async function imCases(directory) {
   const common = bundle(directory + '/common.js'), init = ordinary ? common : bundle(directory + '/7326.js'), entry = bundle(directory + '/im.js');
   const log = logger();
@@ -337,6 +423,7 @@ async function imCases(directory) {
 
   // Execute the actual grouping decision and full-sync implementation, not a rewritten predicate.
   const recent = common(87951);
+  if (ordinary) await ordinaryUnreadCases(recent);
   const route = recent.find(node => node.type === 'ConditionalExpression' && node.consequent.type === 'AwaitExpression' &&
     node.consequent.argument.type === 'CallExpression' && node.consequent.argument.callee.name === (ordinary ? 'ln' : 'Jt'));
   const full = common(77174).assignment('initSessionGroup');

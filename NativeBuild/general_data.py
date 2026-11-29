@@ -193,6 +193,27 @@ ALIAS_REDUCER = r'''case"SET_USER_MAP":{
 }'''
 
 
+def _adapt_unread_sync(p):
+    # The older provider has ordinary unread data but no authoritative manual
+    # marker collection. Missing marker data must not abort ordinary sync or
+    # erase already known manual state; an explicit collection stays authoritative.
+    p.change('const a=null==n?void 0:n.unReadChat,i=(0,N.default)(a).call(a,e=>e.senderAccount||e.groupId),'
+             'o={},s=[];null==n||(0,O.default)(e=n.markedUnReadChat).call(e,e=>{',
+             'if(!n||n.result!==0||!Array.isArray(n.unReadChat))'
+             'throw new Error("Unread synchronization response unavailable");'
+             'const a=n.unReadChat,i=(0,N.default)(a).call(a,e=>e.senderAccount||e.groupId),'
+             'o={},s=[],nativeMarkedUnreadKnown=Array.isArray(n.markedUnReadChat);'
+             'if(!nativeMarkedUnreadKnown&&n.markedUnReadChat!==void 0)'
+             'throw new TypeError("Invalid manual unread marker collection");'
+             'nativeMarkedUnreadKnown&&(0,O.default)(e=n.markedUnReadChat).call(e,e=>{')
+    p.change('let h=e[n]||0;window.isRedblue&&g.rcType===k.IDefine.CHATTYPE.EMAIL_NOTIFY',
+             'let h=e[n]||0;if(!nativeMarkedUnreadKnown&&g.isMarkUnread)h=Math.max(h,1);'
+             'window.isRedblue&&g.rcType===k.IDefine.CHATTYPE.EMAIL_NOTIFY')
+    p.change('const _=o[n]||!1;if((0,j.$imState)().session.current.rcId===g.rcId&&h&&Ut(h,!0)',
+             'const _=nativeMarkedUnreadKnown?o[n]||!1:!!g.isMarkUnread;'
+             'if((0,j.$imState)().session.current.rcId===g.rcId&&h&&Ut(h,!0)')
+
+
 def install_im(app, require):
     p = Patch(app, "plugin/im/dist/static/js/common.js", require)
     # The contact provider still returns {} placeholders, not positional identities.
@@ -321,6 +342,7 @@ def install_im(app, require):
              'n+=(0,u.default)((0,g.$imState)().session)[t[e]].unReadCount||0;',
              'const t=(0,g.$imState)().officialAccount.boxRcIdMap[e]||[];let n=0;for(let e=0;e<t.length;e++)'
              'n+=(0,u.default)((0,g.$imState)().session)[t[e]]?.unReadCount||0;')
+    _adapt_unread_sync(p)
     p.save()
 
     p = Patch(app, "plugin/im/dist/static/js/im.js", require)
