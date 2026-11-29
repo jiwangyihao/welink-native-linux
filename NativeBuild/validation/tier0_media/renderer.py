@@ -1,7 +1,8 @@
 #!/usr/bin/python3
 """Run a genuine empty-profile renderer workload through the frozen media boundary.
 The original launcher, network gate, boundary checks and finite guardian are reused.
-Only the workload command factory is adapted; no account app or media is started.
+Only the workload command factory is adapted. The outer owner supplies synthetic
+video; the genuine renderer uses an empty profile and never requests capture.
 """
 import argparse
 import fcntl
