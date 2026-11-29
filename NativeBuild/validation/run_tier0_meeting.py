@@ -561,6 +561,9 @@ def collect_helper(config, client, pid, kind, lease, root):
     return bundle_receipt(root, request, "windows-" + kind + "-readiness", before, after,
                           min(path.stat().st_mtime for path in paths), max(path.stat().st_mtime for path in paths), succeeded,
                           helper_sha256=helper["sha256"], helper_operation_succeeded=succeeded, helper_failure=failure,
+                          helper_capture_status=("captured" if succeeded else "not-started" if worker.get("operation_started") is False
+                                                 else "failed") if supervisor.get("operation") == "capture" else "not-requested",
+                          application_capture_status="unmeasured",
                           note="Actual helper success/failure retained independently; playback is not capture and neither is peer reception")
 
 
@@ -585,7 +588,9 @@ def attach_audio(bundle, lease, root):
     capture = Path(worker["capture_path"])
     started = (Path(lease) / "operation-ready.json").stat().st_mtime
     ended = capture.stat().st_mtime
-    verify.require(receipt["started_at"] <= started < ended <= receipt["ended_at"], "Native audio is outside the actual window observation interval")
+    frames = verify.load_json(source / "native.json")["frames"]
+    verify.require(len(frames) == 2 and frames[0]["at"] <= started < ended <= frames[-1]["at"],
+                   "Native audio is outside the actual first/last window observations; collect only after the first frame exists")
     remote_reference = config["clients"][sender]["sources"]["audio"]
     local_reference = config["clients"][receiver]["sources"]["audio"]
     # A transferred, pinned remote fixture path is required on the receiver; its
@@ -609,6 +614,22 @@ def attach_audio(bundle, lease, root):
              "peer_acceptance": False}
     new_json(destination / "audio-match.json", match)
     return seal_copy(receipt, destination)
+
+
+def retain_windows_inspection(config, receipt_path, root):
+    record = verify.load_json(receipt_path)
+    spec = config["clients"]["windows"]
+    status = verify.native_initialization_status(record, spec.get("native_audio_endpoints", {}).get("capture"),
+                                                 spec.get("expected_session"))
+    root = Path(root)
+    root.mkdir(mode=0o700, parents=True, exist_ok=False)
+    shutil.copyfile(receipt_path, root / "native-initialization.json")
+    # The existing inspector has no boot/app/run identity. Preserve that absence;
+    # importing it must not stamp today's identity onto a historical denial.
+    return bundle_receipt(root, {"run_id": config["run_id"], "client": "windows"},
+                          "windows-native-initialization", {}, {}, 0, 0, True,
+                          **status, run_identity_observed=False, boot_identity_observed=False,
+                          note="Historical helper initialization only. Application capture remains unmeasured; no API/device retry is performed.")
 
 
 def retain_linux(config, client, receipt_path, root):
@@ -790,6 +811,9 @@ def main():
     helper.add_argument("--config", type=Path, required=True); helper.add_argument("--client", choices=("windows",), required=True)
     helper.add_argument("--pid", type=int, required=True); helper.add_argument("--kind", choices=("audio", "video"), required=True)
     helper.add_argument("--lease", type=Path, required=True); helper.add_argument("--out", type=Path, required=True)
+    inspection = sub.add_parser("retain-windows-inspection", help="Retain the actual no-Start WASAPI inspector; never execute capture")
+    inspection.add_argument("--config", type=Path, required=True); inspection.add_argument("--receipt", type=Path, required=True)
+    inspection.add_argument("--out", type=Path, required=True)
     audio = sub.add_parser("attach-native-audio")
     audio.add_argument("--bundle", type=Path, required=True); audio.add_argument("--lease", type=Path, required=True); audio.add_argument("--out", type=Path, required=True)
     review = sub.add_parser("review-native")
@@ -848,6 +872,8 @@ def main():
         result = collect(args.request, args.out)
     elif command == "collect-helper":
         result = collect_helper(config_from(args.config), args.client, args.pid, args.kind, args.lease, args.out)
+    elif command == "retain-windows-inspection":
+        result = retain_windows_inspection(config_from(args.config), args.receipt, args.out)
     elif command == "attach-native-audio":
         result = attach_audio(args.bundle, args.lease, args.out)
     elif command == "review-native":

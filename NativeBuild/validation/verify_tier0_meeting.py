@@ -373,8 +373,8 @@ def native_receive(receipt, root, review, frames, config, sender, receiver, kind
         measured = audio_match(root / "remote-reference.wav", root / "local-reference.wav", root / match["capture_path"])
         require(measured["decoded_seconds"] >= 1 and measured["remote_correlation"] >= 0.70
                 and measured["local_correlation"] < 0.35, "Audio fails remote match/local-loopback negative control")
-        require(receipt["started_at"] <= match.get("capture_started_at", 0) < match.get("capture_ended_at", 0)
-                <= receipt["ended_at"], "Audio capture is outside the bound live window")
+        require(frames[0]["at"] <= match.get("capture_started_at", 0) < match.get("capture_ended_at", 0)
+                <= frames[-1]["at"], "Audio capture is outside the actual native membership/frame interval")
 
 
 def audio_match(reference, local_reference, capture):
@@ -385,13 +385,16 @@ def audio_match(reference, local_reference, capture):
         raise ValueError("Audio matching requires existing numpy; no install or success fallback") from error
 
     def pcm(path):
-        with wave.open(str(path), "rb") as stream:
-            require(stream.getsampwidth() == 2 and stream.getcomptype() == "NONE" and stream.getnchannels() in (1, 2),
-                    "Audio matcher requires actual mono/stereo PCM16 WAV")
-            rate = stream.getframerate()
-            require(8000 <= rate <= 96000 and 1 <= stream.getnframes() / rate <= 30, "Bounded 1..30-second decoded PCM required")
-            data = np.frombuffer(stream.readframes(stream.getnframes()), dtype="<i2").astype(np.float64)
-            return rate, data.reshape(-1, stream.getnchannels()).mean(axis=1)
+        try:
+            with wave.open(str(path), "rb") as stream:
+                require(stream.getsampwidth() == 2 and stream.getcomptype() == "NONE" and stream.getnchannels() in (1, 2),
+                        "Audio matcher requires actual mono/stereo PCM16 WAV")
+                rate = stream.getframerate()
+                require(8000 <= rate <= 96000 and 1 <= stream.getnframes() / rate <= 30, "Bounded 1..30-second decoded PCM required")
+                data = np.frombuffer(stream.readframes(stream.getnframes()), dtype="<i2").astype(np.float64)
+                return rate, data.reshape(-1, stream.getnchannels()).mean(axis=1)
+        except (wave.Error, EOFError) as error:
+            raise ValueError("Actual PCM artifact is not a decodable WAV") from error
 
     rate, recorded = pcm(capture)
     require(float(np.std(recorded)) > 8, "Capture is silent/near-silent")
@@ -420,6 +423,25 @@ def audio_match(reference, local_reference, capture):
 
     return {"decoded_seconds": len(recorded) / rate, "remote_correlation": correlation(reference),
             "local_correlation": correlation(local_reference)}
+
+
+def native_initialization_status(record, endpoint, session):
+    """Classify the actual initialization-only inspector, never app capture."""
+    require(record.get("operation") == "exact-Senary-WASAPI-initialization-only"
+            and record.get("phase") == "shared_native_format_initialize", "Unsupported native inspection receipt")
+    require(endpoint and record.get("endpoint") == endpoint and record.get("same_user") is True
+            and record.get("same_session") is True and record.get("session") == session
+            and record.get("elevated") is False, "Native inspection endpoint/interactive identity mismatch")
+    require(record.get("capture_started") is False and record.get("default_endpoint_used") is False
+            and record.get("volume_changed") is False and record.get("peer_acceptance") is False,
+            "Initialization-only receipt must not claim capture, fallback, setting changes or peer acceptance")
+    code = int(record["initialize_hresult"], 16)
+    require(0 <= code <= 0xffffffff and record.get("initialized") is (code == 0), "Inconsistent initialization result")
+    return {"helper_initialization_status": "initialized" if code == 0 else "denied" if code == 0x80070005 else "failed",
+            "helper_capture_status": "denied" if code == 0x80070005 else "not-started",
+            "application_capture_status": "unmeasured", "capture_started": False,
+            "initialize_hresult": record["initialize_hresult"], "native_mix_format": record.get("native_mix_format"),
+            "automatic_api_or_device_fallback": False}
 
 
 def prior_e2e(ledger, root):
@@ -467,6 +489,70 @@ def prior_e2e(ledger, root):
     return result
 
 
+def observation_interval(candidate):
+    receipt, _root, payload, _membership, _identifier = candidate
+    observations = payload if receipt["kind"] == "cdp" else payload[1]
+    times = [item.get("at") for item in observations]
+    require(len(times) >= 2 and all(number(value) for value in times)
+            and all(right > left for left, right in zip(times, times[1:])), "Actual observation timestamps must strictly advance")
+    require(times[-1] - times[0] >= 1, "Actual roster/frame observations must be separated by at least one second")
+    return times[0], times[-1]
+
+
+def pair_directions(chosen, config, overlap):
+    result = {}
+    for sender in config["clients"]:
+        receiver = next(client for client in config["clients"] if client != sender)
+        for kind in KINDS:
+            key = sender + "->" + receiver + ":" + kind
+            try:
+                tx, rx = chosen[sender], chosen[receiver]
+                require(tx[3]["rtc_user_id"] != rx[3]["rtc_user_id"], "Same RTC actor/local loopback")
+                if tx[0]["kind"] == "cdp":
+                    cdp_transmit(tx[2], config, sender, kind)
+                else:
+                    native_transmit(tx[0], tx[2][0], config, sender, kind)
+                if rx[0]["kind"] == "cdp":
+                    cdp_receive(rx[2], tx[3]["rtc_user_id"], kind)
+                else:
+                    native_receive(rx[0], rx[1], *rx[2], config, sender, receiver, kind)
+                    if kind == "audio":
+                        capture = load_json(rx[1] / "audio-match.json")
+                        require(min(overlap[1], capture["capture_ended_at"]) -
+                                max(overlap[0], capture["capture_started_at"]) >= 1,
+                                "Actual native audio capture does not overlap the sender/receiver observations")
+                result[key] = {"passed": True, "sender_evidence": tx[4], "receiver_evidence": rx[4]}
+            except (OSError, KeyError, TypeError, ValueError) as error:
+                result[key] = {"passed": False, "reason": str(error)}
+    return result
+
+
+def select_evidence_pair(valid, config):
+    names = list(config["clients"])
+    chosen, overlap, best_score = {}, None, None
+    directions = {sender + "->" + receiver + ":" + kind: {"passed": False,
+                  "reason": "Actual roster/frame observation intervals from both peers must overlap"}
+                  for sender in names for receiver in names if sender != receiver for kind in KINDS}
+    compatible = 0
+    for left in valid[names[0]]:
+        left_start, left_end = observation_interval(left)
+        for right in valid[names[1]]:
+            right_start, right_end = observation_interval(right)
+            current_overlap = (max(left_start, right_start), min(left_end, right_end))
+            if current_overlap[1] - current_overlap[0] < 1:
+                continue
+            compatible += 1
+            current = dict(zip(names, (left, right)))
+            checked = pair_directions(current, config, current_overlap)
+            # Complete current proof wins over a newer partial collection or an
+            # earlier equal-time unreviewed bundle. Recency breaks quality ties.
+            score = (sum(item["passed"] for item in checked.values()), current_overlap[1], current_overlap[0])
+            if best_score is None or score > best_score:
+                chosen, directions, overlap, best_score = current, checked, current_overlap, score
+    return chosen, directions, {"compatible_pairs_evaluated": compatible, "actual_overlap": overlap,
+                                "selection_rule": "most validated directions, then newest actual overlap"}
+
+
 def evaluate(ledger, root, now=None):
     now = time.time() if now is None else now
     require(ledger.get("schema") == SCHEMA, "Unsupported ledger")
@@ -492,6 +578,9 @@ def evaluate(ledger, root, now=None):
             if receipt.get("kind") not in ("cdp", "windows-native"):
                 local = {"id": item["id"], "kind": receipt["kind"], "client": receipt.get("client"),
                          "peer_acceptance": False, "historical": True, "usable_live_readiness": False}
+                for field in ("helper_initialization_status", "helper_capture_status", "application_capture_status", "initialize_hresult"):
+                    if field in receipt:
+                        local[field] = receipt[field]
                 if receipt.get("identity"):
                     try:
                         current = active_identity(ledger, receipt["client"], now)
@@ -519,38 +608,17 @@ def evaluate(ledger, root, now=None):
                 review, frames = native_review(receipt, directory, config, client)
                 membership = review["membership"]
                 payload = (review, frames)
-            valid[client].append((receipt, directory, payload, membership, item["id"]))
+            candidate = (receipt, directory, payload, membership, item["id"])
+            _first, last = observation_interval(candidate)
+            require(0 <= now - last <= config["max_evidence_age_seconds"], "Actual roster/frame evidence expired")
+            valid[client].append(candidate)
         except (OSError, KeyError, TypeError, ValueError) as error:
             result["rejected_evidence"].append({"id": item.get("id"), "reason": str(error)})
-    names = list(config["clients"])
-    # Pick the newest overlapping pair, not two unrelated historical successes.
-    pairs = [(a, b) for a in valid[names[0]] for b in valid[names[1]]
-             if min(a[0]["ended_at"], b[0]["ended_at"]) - max(a[0]["started_at"], b[0]["started_at"]) >= 1]
-    pair = max(pairs, key=lambda values: min(item[0]["ended_at"] for item in values), default=None)
-    chosen = dict(zip(names, pair)) if pair else {}
-    for client in names:
+    chosen, result["directions"], result["pair_selection"] = select_evidence_pair(valid, config)
+    for client in config["clients"]:
         result["membership"][client] = {"passed": client in chosen,
             "reason": None if client in chosen else "Fresh overlapping actual membership observations from both peers are required"}
-    for sender in names:
-        receiver = next(client for client in names if client != sender)
-        for kind in KINDS:
-            key = sender + "->" + receiver + ":" + kind
-            try:
-                require(pair is not None, "Both actual memberships must overlap")
-                tx, rx = chosen[sender], chosen[receiver]
-                require(tx[3]["rtc_user_id"] != rx[3]["rtc_user_id"], "Same RTC actor/local loopback")
-                if tx[0]["kind"] == "cdp":
-                    cdp_transmit(tx[2], config, sender, kind)
-                else:
-                    native_transmit(tx[0], tx[2][0], config, sender, kind)
-                if rx[0]["kind"] == "cdp":
-                    cdp_receive(rx[2], tx[3]["rtc_user_id"], kind)
-                else:
-                    native_receive(rx[0], rx[1], *rx[2], config, sender, receiver, kind)
-                result["directions"][key] = {"passed": True, "sender_evidence": tx[4], "receiver_evidence": rx[4]}
-            except (OSError, KeyError, TypeError, ValueError) as error:
-                result["directions"][key] = {"passed": False, "reason": str(error)}
-    result["meetingPassedEndToEnd"] = bool(pair) and all(item["passed"] for item in result["directions"].values())
+    result["meetingPassedEndToEnd"] = bool(chosen) and all(item["passed"] for item in result["directions"].values())
     result["prior_operations"] = prior_e2e(ledger, root)
     result["allFourPassedEndToEnd"] = result["meetingPassedEndToEnd"] and all(
         item["passed"] for item in result["prior_operations"].values())
@@ -583,6 +651,35 @@ def regression_ledger():
                         client_config_sha256=client_config_hash(config, name))
         ledger["clients"][name] = {"availability": "online", "observation": identity}
     return ledger
+
+
+def regression_candidates():
+    config = regression_ledger()["config"]
+    valid = {}
+    for client, spec in config["clients"].items():
+        spec["devices"] = {"audioinput": client + "-mic", "videoinput": client + "-camera", "audiooutput": client + "-speaker"}
+    for client in config["clients"]:
+        peer = next(name for name in config["clients"] if name != client)
+        samples = regression_samples()
+        for index, sample in enumerate(samples):
+            sample.update(at=100 + index * 10, rtc_user_id=client + "-rtc", joined=True, room_joined=True,
+                          connection="CONNECTED", meeting_id=config["meeting_id"], origin=config["meeting_origin"],
+                          self_participant_id=client + "-member", session_key=client + "-session",
+                          roster=["linux-member", "windows-member"], selected_devices=config["clients"][client]["devices"])
+            audio = sample["inbound"][0]
+            audio["rtc_user_id"] = peer + "-rtc"
+            video = {**copy.deepcopy(audio), "kind": "video", "track_id": "remote-video", "ssrc": 100,
+                     "framesDecoded": 10 + index * 5,
+                     "surfaces": [{"element": "video:0", "visible": True, "paused": False,
+                                   "width": 320, "height": 180, "frames": 10 + index * 5}]}
+            sample["inbound"].append(video)
+            sample["outbound"] = [{"kind": kind, "track_id": client + "-" + kind, "ssrc": 200 + position,
+                "rtc_user_id": client + "-rtc", "local": True, "ready_state": "live", "enabled": True,
+                "device_id": config["clients"][client]["devices"]["audioinput" if kind == "audio" else "videoinput"],
+                "bytesSent": index * 1000, "packetsSent": index * 10} for position, kind in enumerate(KINDS)]
+        receipt = {"kind": "cdp", "started_at": 80, "ended_at": 150}
+        valid[client] = [(receipt, Path("."), samples, validate_membership(samples, config, client), client + "-complete")]
+    return config, valid
 
 
 class EvidenceRegressions(unittest.TestCase):
@@ -722,6 +819,119 @@ class EvidenceRegressions(unittest.TestCase):
             loopback = audio_match(paths[0], paths[1], paths[1])
             self.assertLess(loopback["remote_correlation"], 0.35)
             self.assertGreaterEqual(loopback["local_correlation"], 0.70)
+
+    def test_native_initializer_denial_is_not_application_capture_failure(self):
+        record = {"operation": "exact-Senary-WASAPI-initialization-only", "phase": "shared_native_format_initialize",
+                  "endpoint": "explicit-test-endpoint", "same_user": True, "same_session": True, "session": 1,
+                  "elevated": False, "capture_started": False, "default_endpoint_used": False, "volume_changed": False,
+                  "peer_acceptance": False, "initialize_hresult": "0x80070005", "initialized": False}
+        status = native_initialization_status(record, "explicit-test-endpoint", 1)
+        self.assertEqual(status["helper_capture_status"], "denied")
+        self.assertEqual(status["application_capture_status"], "unmeasured")
+        self.assertFalse(status["automatic_api_or_device_fallback"])
+        with self.assertRaises(ValueError):
+            native_initialization_status(record, "other-device", 1)
+        record.update(initialize_hresult="0x00000000", initialized=True)
+        status = native_initialization_status(record, "explicit-test-endpoint", 1)
+        self.assertEqual(status["helper_capture_status"], "not-started")
+        self.assertEqual(status["application_capture_status"], "unmeasured")
+        record["capture_started"] = True
+        with self.assertRaises(ValueError):
+            native_initialization_status(record, "explicit-test-endpoint", 1)
+
+    def test_disjoint_actual_observations_do_not_overlap_via_collection_envelopes(self):
+        config, valid = regression_candidates()
+        later = copy.deepcopy(valid["windows"][0])
+        for sample in later[2]: sample["at"] += 20
+        valid["windows"] = [later]
+        chosen, directions, selection = select_evidence_pair(valid, config)
+        self.assertFalse(chosen)
+        self.assertEqual(selection["compatible_pairs_evaluated"], 0)
+        self.assertFalse(any(item["passed"] for item in directions.values()))
+        # Native wrappers can likewise begin long before the first PrintWindow.
+        native = ({"kind": "windows-native", "started_at": 80, "ended_at": 150}, Path("."),
+                  ({}, [{"at": 120}, {"at": 130}]), later[3], "native-disjoint")
+        valid["windows"] = [native]
+        self.assertEqual(observation_interval(native), (120, 130))
+        self.assertFalse(select_evidence_pair(valid, config)[0])
+
+    def test_incomplete_newer_pair_does_not_mask_complete_current_pair(self):
+        config, valid = regression_candidates()
+        old = valid["windows"][0]
+        newer = copy.deepcopy(old)
+        newer[0]["ended_at"] = 160
+        for sample in newer[2]:
+            sample["at"] += 5
+            sample["inbound"] = []
+        newer = (*newer[:4], "windows-newer-incomplete")
+        valid["windows"] = [old, newer]
+        chosen, directions, selection = select_evidence_pair(valid, config)
+        self.assertEqual(selection["compatible_pairs_evaluated"], 2)
+        self.assertEqual(chosen["windows"][4], "windows-complete")
+        self.assertTrue(all(item["passed"] for item in directions.values()))
+
+    def test_equal_time_revised_evidence_is_evaluated_not_first_match(self):
+        config, valid = regression_candidates()
+        complete = valid["windows"][0]
+        partial = copy.deepcopy(complete)
+        partial[2][-1]["inbound"][1]["surfaces"][0]["visible"] = False
+        partial = (*partial[:4], "windows-first-incomplete")
+        # Reviews retain the original native capture timestamps. Selection must
+        # compare supported directions even when every ordering timestamp ties.
+        valid["windows"] = [partial, complete]
+        chosen, directions, selection = select_evidence_pair(valid, config)
+        self.assertEqual(selection["compatible_pairs_evaluated"], 2)
+        self.assertEqual(chosen["windows"][4], "windows-complete")
+        self.assertTrue(all(item["passed"] for item in directions.values()))
+
+    def test_equal_time_native_review_can_improve_supported_directions(self):
+        import tempfile
+        config, valid = regression_candidates()
+        for index, client in enumerate(config["clients"]):
+            config["clients"][client]["sources"] = {
+                kind: {"sha256": str(index * 2 + position + 1) * 64, "marker": client + "-fixture-marker"}
+                for position, kind in enumerate(KINDS)}
+        with tempfile.TemporaryDirectory(prefix="tier0-native-pair-regression-") as temporary:
+            root = Path(temporary)
+            frames, files = [], {}
+            for index in (0, 1):
+                pixels = bytes([index * 255]) * (16 * 16 * 3)
+                name = "window-" + str(index) + ".bmp"
+                header = b"BM" + struct.pack("<IHHI", 54 + len(pixels), 0, 0, 54)
+                bitmap = struct.pack("<IiiHHIIiiII", 40, 16, 16, 1, 24, 0, len(pixels), 0, 0, 0, 0)
+                (root / name).write_bytes(header + bitmap + pixels)
+                files[name] = file_hash(root / name)
+                frames.append({"path": name, "at": 100 + index * 10})
+            review = {"transmit": {}, "receive": {}}
+            for kind in KINDS:
+                device = "audioinput" if kind == "audio" else "videoinput"
+                review["transmit"][kind] = {"selected_device": config["clients"]["windows"]["devices"][device],
+                    "source_sha256": config["clients"]["windows"]["sources"][kind]["sha256"],
+                    "actual_app_selection_observed": True, "evidence": ["window-0.bmp"]}
+                review["receive"][kind] = {"sender": "linux", "receiver": "windows", "peer_participant_id": "linux-member",
+                    "source_sha256": config["clients"]["linux"]["sources"][kind]["sha256"], "actual_remote_playout_observed": True}
+            review["receive"]["video"].update(remote_tile=True, source_marker="linux-fixture-marker",
+                roi=[0, 0, 16, 16], evidence=["window-0.bmp", "window-1.bmp"])
+            receipt = {"kind": "windows-native", "started_at": 80, "ended_at": 150, "files": files}
+            membership = valid["windows"][0][3]
+            complete_video = (receipt, root, (review, frames), membership, "native-reviewed-video")
+            partial_review = copy.deepcopy(review)
+            partial_review["receive"]["video"]["source_marker"] = "unconfirmed"
+            partial = (receipt, root, (partial_review, frames), membership, "native-first-incomplete")
+            valid["windows"] = [partial, complete_video]
+            chosen, directions, selection = select_evidence_pair(valid, config)
+            self.assertEqual(selection["compatible_pairs_evaluated"], 2)
+            self.assertEqual(chosen["windows"][4], "native-reviewed-video")
+            self.assertTrue(directions["linux->windows:video"]["passed"])
+            self.assertFalse(directions["linux->windows:audio"]["passed"])  # No fabricated capture.
+
+    def test_invalid_pcm_is_a_rejected_pair_not_an_evaluator_abort(self):
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="tier0-invalid-pcm-") as temporary:
+            path = Path(temporary) / "not-a-wave.wav"
+            path.write_bytes(b"not a WAV")
+            with self.assertRaises(ValueError):
+                audio_match(path, path, path)
 
 
 def main():
