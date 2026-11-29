@@ -1,0 +1,751 @@
+#!/usr/bin/env python3
+"""Strict, offline evaluation of retained Tier-0 meeting observations.
+
+No network, UI, microphone, camera, permission or account operations occur here.
+`self-test` exercises synthetic regression records only; it is not peer proof.
+"""
+
+import argparse
+import copy
+import hashlib
+import ipaddress
+import json
+import math
+from pathlib import Path
+import struct
+import sys
+import time
+import unittest
+
+SCHEMA = "tier0-meeting-ledger/v1"
+BUNDLE_SCHEMA = "tier0-meeting-bundle/v1"
+IDENTITY_FIELDS = ("client_id", "run_id", "boot_id", "host", "process", "build_sha256",
+                   "source_sha256", "devices_sha256", "client_config_sha256")
+KINDS = ("audio", "video")
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def load_json(path):
+    def reject(value):
+        raise ValueError("Non-finite JSON number: " + value)
+    return json.loads(Path(path).read_text(encoding="utf-8-sig"), parse_constant=reject)
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
+
+
+def value_hash(value):
+    return hashlib.sha256(canonical(value)).hexdigest()
+
+
+def file_hash(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def number(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def identity_key(identity):
+    require(isinstance(identity, dict), "Missing observed process identity")
+    for key in IDENTITY_FIELDS:
+        require(identity.get(key) not in (None, "", {}), "Missing identity field: " + key)
+    process = identity["process"]
+    require(type(process.get("pid")) is int and process["pid"] > 0 and process.get("start_id")
+            and process.get("executable_sha256"), "Incomplete PID/start/executable binding")
+    return {key: identity[key] for key in IDENTITY_FIELDS}
+
+
+def same_identity(left, right):
+    return identity_key(left) == identity_key(right)
+
+
+def client_config_hash(config, client):
+    return value_hash(config["clients"][client])
+
+
+def confined(root, relative):
+    require(isinstance(relative, str) and relative and "\\" not in relative,
+            "Artifact names must be relative POSIX paths")
+    path = Path(relative)
+    require(not path.is_absolute() and ".." not in path.parts, "Artifact escapes bundle")
+    target = root / path
+    require(target.resolve().is_relative_to(root.resolve()), "Artifact symlink escapes bundle")
+    require(target.is_file() and not target.is_symlink(), "Missing/non-regular artifact: " + relative)
+    return target
+
+
+def read_bundle(directory, expected_hash=None):
+    root = Path(directory)
+    receipt_path = root / "receipt.json"
+    if expected_hash:
+        require(file_hash(receipt_path) == expected_hash, "Retained receipt changed")
+    receipt = load_json(receipt_path)
+    require(receipt.get("schema") == BUNDLE_SCHEMA, "Unsupported evidence bundle")
+    require(isinstance(receipt.get("files"), dict) and receipt["files"], "Empty evidence bundle")
+    for name, digest in receipt["files"].items():
+        require(file_hash(confined(root, name)) == digest, "Artifact hash mismatch: " + name)
+    return receipt, root
+
+
+def active_identity(ledger, client, now):
+    state = ledger["clients"][client]
+    require(state.get("availability") == "online", "Client offline: pending deployment/peer step")
+    observation = state.get("observation")
+    identity_key(observation)
+    require(observation["run_id"] == ledger["run_id"], "Run identity changed")
+    require(observation["client_id"] == ledger["config"]["clients"][client]["client_id"], "Wrong client")
+    require(observation["client_config_sha256"] == client_config_hash(ledger["config"], client),
+            "Client configuration changed; refresh only this client's observation")
+    age = now - observation["observed_at"]
+    require(0 <= age <= ledger["config"]["max_observation_age_seconds"],
+            "Fresh boot/run observation required; old permission state is not an admission gate")
+    return observation
+
+
+def validate_live_bundle(receipt, ledger, client, now):
+    require(receipt.get("client") == client and receipt.get("run_id") == ledger["run_id"], "Wrong run/client")
+    require(receipt.get("proof_scope") == "real-two-peer", "Local/regression evidence is not peer proof")
+    require(receipt.get("kind") in ("cdp", "windows-native"), "Producer/local capture is not a receiver")
+    require(receipt.get("collector_completed") is True, "Collector failed; retained partial artifacts are not acceptance")
+    own = active_identity(ledger, client, now)
+    require(same_identity(receipt["identity"], own), "Stale boot/run/build/device/source evidence")
+    require(same_identity(receipt["identity"], receipt["identity_after"]), "Identity changed during collection")
+    start, end = receipt.get("started_at"), receipt.get("ended_at")
+    require(number(start) and number(end) and start < end <= now + 2, "Invalid collection window")
+    require(1 <= end - start <= 120, "Observation window must be finite (1..120 seconds)")
+    require(now - end <= ledger["config"]["max_evidence_age_seconds"], "Evidence window expired")
+    peer = next(key for key in ledger["clients"] if key != client)
+    require(same_identity(receipt["peer_identity"], active_identity(ledger, peer, now)),
+            "Peer reboot/run/build/device/source changed")
+    return peer
+
+
+def validate_linux_route(receipt, root, config):
+    spec = config["clients"]["linux"]
+    plan = load_json(confined(root, "linux-plan.json"))
+    require(plan.get("schema") == "tier0-media-plan/v1" and plan.get("mode") == "run"
+            and plan.get("identity") == spec.get("media_session_identity"), "Missing actual contained run/session proof")
+    require(plan["identity"]["boot_id"] == receipt["identity"]["boot_id"], "Private graph belongs to an old boot")
+    require(plan["sha256"]["fixture"] == spec["sources"]["audio"]["sha256"]
+            and plan["sha256"]["video_fixture"] == spec["sources"]["video"]["sha256"], "Wrong private synthetic source")
+    boundaries = []
+    for phase in ("before", "after"):
+        media = load_json(confined(root, "linux-" + phase + "-media.json"))
+        require(media.get("schema") == "tier0-media-receipt/v1" and media.get("identity") == plan["identity"]
+                and media.get("plan_sha256") == file_hash(root / "linux-plan.json")
+                and media.get("peer_acceptance") is False, "Actual live graph identity/plan mismatch")
+        ready = (media.get("graph") or {}).get("ready")
+        require(isinstance(ready, dict) and ready.get("identity") == plan["identity"], "Private graph was not actually ready")
+        events_path = confined(root, "linux-" + phase + "-events.jsonl")
+        events = [json.loads(line) for line in events_path.read_text().splitlines() if line]
+        require(events and not any(event.get("event") in ("error", "inside_closed", "closed") for event in events),
+                "Private runtime already failed/closed during receiver collection")
+        starts = [event for event in events if event.get("event") == "app_started"]
+        boundary = [event for event in events if event.get("event") == "boundary"]
+        require(len(starts) == 1 and len(boundary) == 1 and boundary[0].get("passed") is True,
+                "Actual contained app admission/boundary event is absent")
+        process = receipt["identity"]["process"]
+        require(starts[0].get("pid") == process["pid"] and str(starts[0].get("start_ticks")) == process["start_id"]
+                and starts[0].get("executable") == process["executable"], "Observed app is not the admitted private-route process")
+        require(boundary[0].get("private_mount_user_ipc_network") is True
+                and boundary[0].get("external_proc_denied") is True and boundary[0].get("video"),
+                "Private media/device boundary is not established")
+        boundaries.append(boundary[0]["video"])
+    require(boundaries[0] == boundaries[1], "Virtual video device identity changed during collection")
+
+
+def validate_membership(samples, config, client):
+    require(isinstance(samples, list) and len(samples) >= 2, "Two actual membership observations required")
+    own = config["clients"][client]["participant_id"]
+    peer = next(value["participant_id"] for key, value in config["clients"].items() if key != client)
+    require(own != peer, "Endpoints cannot be the same participant")
+    session = samples[0].get("session_key")
+    rtc_user = samples[0].get("rtc_user_id")
+    require(session and rtc_user, "Missing actual room session/RTC identity")
+    for sample in samples:
+        require(sample.get("joined") is True and sample.get("room_joined") is True
+                and sample.get("connection") == "CONNECTED", "Join request/readiness is not actual membership")
+        require(sample.get("meeting_id") == config["meeting_id"] and sample.get("self_participant_id") == own,
+                "Wrong meeting/self membership")
+        require(sample.get("session_key") == session and sample.get("rtc_user_id") == rtc_user,
+                "Meeting session/RTC actor changed")
+        roster = sample.get("roster", [])
+        require(own in roster and peer in roster, "Both actual peers must be in the received roster")
+        require(sample.get("origin") == config["meeting_origin"], "Wrong meeting origin")
+    require(samples[-1]["at"] - samples[0]["at"] >= 1, "Membership samples are not temporally separated")
+    return {"session_key": session, "rtc_user_id": rtc_user}
+
+
+def changed(first, last, key, minimum=0):
+    a, b = first.get(key), last.get(key)
+    return number(a) and number(b) and b - a > minimum
+
+
+def nonlocal_address(value):
+    try:
+        address = ipaddress.ip_address(value)
+    except (ValueError, TypeError):
+        return False  # An unresolved/missing candidate does not establish a non-loopback transport.
+    if getattr(address, "ipv4_mapped", None):
+        address = address.ipv4_mapped
+    return not (address.is_loopback or address.is_unspecified or address.is_link_local or address.is_multicast)
+
+
+def transport_ok(stream):
+    transport = stream.get("transport", {})
+    return (transport.get("dtls_state") == "connected" and transport.get("pair_state") == "succeeded"
+            and transport.get("nominated") is True and nonlocal_address(transport.get("remote_address")))
+
+
+def matching_streams(first, last, direction, kind, peer=None):
+    fields = ("track_id", "ssrc", "rtc_user_id")
+    for left in first.get(direction, []):
+        if left.get("kind") != kind or (peer is not None and left.get("rtc_user_id") != peer):
+            continue
+        for right in last.get(direction, []):
+            if right.get("kind") == kind and all(left.get(key) == right.get(key) and left.get(key) not in (None, "") for key in fields):
+                yield left, right
+
+
+def cdp_transmit(samples, config, client, kind):
+    first, last = samples[0], samples[-1]
+    input_key = "audioinput" if kind == "audio" else "videoinput"
+    selected = config["clients"][client]["devices"][input_key]
+    require(selected and selected not in ("default", "communications"), "Default/physical fallback is forbidden")
+    for sample in samples:
+        require(sample.get("selected_devices", {}).get(input_key) == selected, "Wrong selected source device")
+    for left, right in matching_streams(first, last, "outbound", kind, first["rtc_user_id"]):
+        if all(item.get("ready_state") == "live" and item.get("enabled") is True
+               and item.get("device_id") == selected and item.get("local") is True for item in (left, right)):
+            if changed(left, right, "bytesSent") and changed(left, right, "packetsSent"):
+                return
+    raise ValueError("No advancing outbound track bound to the exact selected source")
+
+
+def cdp_receive(samples, sender_rtc, kind):
+    first, last = samples[0], samples[-1]
+    require(sender_rtc and sender_rtc != first["rtc_user_id"], "Local loopback cannot be the peer")
+    for left, right in matching_streams(first, last, "inbound", kind, sender_rtc):
+        if not all(item.get("remote") is True and item.get("binding") == "hrtc-user-ssrc-receiver-track"
+                   and item.get("stats_type") == "inbound-rtp" and item.get("ready_state") == "live"
+                   and transport_ok(item) for item in (left, right)):
+            continue
+        if not (changed(left, right, "bytesReceived") and changed(left, right, "packetsReceived")):
+            continue
+        if kind == "audio":
+            if changed(left, right, "totalAudioEnergy") and changed(left, right, "totalSamplesDuration"):
+                return
+        elif changed(left, right, "framesDecoded", 1):
+            for a in left.get("surfaces", []):
+                for b in right.get("surfaces", []):
+                    if (a.get("element") == b.get("element") and all(surface.get("visible") is True
+                            and surface.get("paused") is False and surface.get("width", 0) > 0
+                            and surface.get("height", 0) > 0 for surface in (a, b))
+                            and changed(a, b, "frames", 1)):
+                        return
+    raise ValueError("No advancing, decoded, direction-bound remote " + kind + " receiver" +
+                     (" with a visible advancing surface" if kind == "video" else " with decoded nonzero energy"))
+
+
+def bmp_region(path, roi):
+    data = Path(path).read_bytes()
+    require(data[:2] == b"BM" and len(data) >= 54, "Native surface must be an actual BMP")
+    offset = struct.unpack_from("<I", data, 10)[0]
+    header, width, signed_height, planes, bits, compression = struct.unpack_from("<IiiHHI", data, 14)
+    height = abs(signed_height)
+    require(header >= 40 and planes == 1 and bits in (24, 32) and compression == 0 and width > 0 and height > 0,
+            "Unsupported native BMP layout")
+    require(isinstance(roi, list) and len(roi) == 4 and all(type(v) is int for v in roi), "Exact native remote-tile ROI required")
+    x, y, w, h = roi
+    require(x >= 0 and y >= 0 and w >= 16 and h >= 16 and x + w <= width and y + h <= height, "ROI outside actual window")
+    pixel = bits // 8
+    stride = ((width * bits + 31) // 32) * 4
+    require(len(data) >= offset + stride * height, "Truncated BMP")
+    # Sample a bounded grid; exclude alpha, borders, cursors and unrelated UI via the reviewed remote-tile ROI.
+    pixels = bytearray()
+    for row in range(y, y + h, max(1, h // 64)):
+        stored = height - 1 - row if signed_height > 0 else row
+        for col in range(x, x + w, max(1, w // 64)):
+            pos = offset + stored * stride + col * pixel
+            pixels.extend(data[pos:pos + 3])
+    return bytes(pixels)
+
+
+def native_review(receipt, root, config, client):
+    require("native-review.json" in receipt["files"], "Native capture retained; human peer/roster/source review is pending")
+    review = load_json(root / "native-review.json")
+    require(review.get("schema") == "tier0-native-review/v1" and review.get("reviewer")
+            and review.get("basis") == "actual-captured-window-and-source-markers", "Explicit human native-window review required")
+    require(review.get("run_id") == receipt["run_id"] and review.get("client") == client,
+            "Native review run/client mismatch")
+    require(receipt["ended_at"] <= review.get("reviewed_at", 0), "Review predates the captured evidence")
+    captured = {key: value for key, value in receipt["files"].items() if key != "native-review.json"}
+    require(review.get("artifact_sha256") == captured, "Review is not bound to every actual collected artifact")
+    native = load_json(root / "native.json")
+    frames = native.get("frames", [])
+    require(len(frames) == 2 and frames[1]["at"] - frames[0]["at"] >= 1,
+            "Two separately captured native frames required")
+    for frame in frames:
+        require(frame["path"] in captured and frame["pid"] == receipt["identity"]["process"]["pid"],
+                "Native window is not owned by the observed app")
+        require(frame["process_start"] == receipt["identity"]["process"]["start_id"], "Window process lifetime mismatch")
+        require(receipt["started_at"] <= frame["at"] <= receipt["ended_at"] and frame.get("print_window_reported") is True,
+                "Native frame is stale/outside the bound collection window")
+    membership = review.get("membership", {})
+    peer = next(key for key in config["clients"] if key != client)
+    require(membership.get("meeting_id") == config["meeting_id"] and membership.get("joined") is True
+            and membership.get("self_participant_id") == config["clients"][client]["participant_id"]
+            and membership.get("peer_participant_id") == config["clients"][peer]["participant_id"],
+            "Native review does not establish both actual members")
+    require(membership.get("evidence") == [frame["path"] for frame in frames]
+            and membership.get("rtc_user_id") and membership.get("session_key")
+            and membership.get("rtc_identity_basis") == "actual-peer-binding"
+            and membership.get("rtc_identity_evidence") in captured,
+            "Native membership/RTC attribution must cite actual retained identity evidence, never a guessed actor ID")
+    return review, frames
+
+
+def native_transmit(receipt, review, config, client, kind):
+    proof = review.get("transmit", {}).get(kind, {})
+    key = "audioinput" if kind == "audio" else "videoinput"
+    citations = proof.get("evidence", [])
+    require(isinstance(citations, list) and citations and all(name in receipt["files"] and
+            (name.endswith(".bmp") or name in ("uia-0.json", "uia-1.json")) for name in citations),
+            "Source-selection review must cite actual captured UI, not a request/config or producer assertion")
+    require(proof.get("selected_device") == config["clients"][client]["devices"][key]
+            and proof.get("source_sha256") == config["clients"][client]["sources"][kind]["sha256"]
+            and proof.get("actual_app_selection_observed") is True,
+            "Native exact app source selection is not established")
+
+
+def native_receive(receipt, root, review, frames, config, sender, receiver, kind):
+    proof = review.get("receive", {}).get(kind, {})
+    require(proof.get("sender") == sender and proof.get("receiver") == receiver
+            and proof.get("peer_participant_id") == config["clients"][sender]["participant_id"],
+            "Wrong native sender/receiver/peer attribution")
+    remote_hash = config["clients"][sender]["sources"][kind]["sha256"]
+    local_hash = config["clients"][receiver]["sources"][kind]["sha256"]
+    require(remote_hash != local_hash and proof.get("source_sha256") == remote_hash,
+            "Peer source must be distinct from the local loopback source")
+    if kind == "video":
+        expected_marker = config["clients"][sender]["sources"]["video"].get("marker")
+        require(proof.get("remote_tile") is True and expected_marker and proof.get("source_marker") == expected_marker
+                and proof.get("evidence") == [frame["path"] for frame in frames],
+                "Human attribution of both actual configured remote source markers is missing")
+        a, b = [bmp_region(confined(root, frame["path"]), proof.get("roi")) for frame in frames]
+        require(len(a) == len(b) and a and sum(abs(x - y) > 12 for x, y in zip(a, b)) / len(a) >= 0.01,
+                "Reviewed remote tile did not visibly change")
+    else:
+        require(proof.get("actual_remote_playout_observed") is True, "Microphone/local helper capture alone is not app reception")
+        require("audio-match.json" in receipt["files"], "Measured remote audio and local negative control are missing")
+        match = load_json(root / "audio-match.json")
+        require(match.get("schema") == "tier0-audio-match/v1" and match.get("sender") == sender
+                and match.get("receiver") == receiver and match.get("run_id") == receipt["run_id"], "Audio direction/run mismatch")
+        require(match.get("reference_sha256") == remote_hash and match.get("local_reference_sha256") == local_hash,
+                "Wrong audio source/reference")
+        require(match.get("capture_path") in receipt["files"]
+                and match.get("capture_sha256") == receipt["files"][match["capture_path"]], "Measured audio file is absent/changed")
+        require(receipt["files"].get("remote-reference.wav") == remote_hash
+                and receipt["files"].get("local-reference.wav") == local_hash,
+                "Both actual reference waveforms must accompany the receiver capture")
+        worker = load_json(confined(root, "audio-worker-result.json"))
+        supervisor = load_json(confined(root, "audio-supervisor-result.json"))
+        spec = config["clients"][receiver]
+        require(worker.get("run") == spec.get("helper_run_id") == supervisor.get("run")
+                and worker.get("operation") == "capture" and supervisor.get("operation") == "capture"
+                and worker.get("exit_code") == 0 and supervisor.get("exit_code") == 0
+                and worker.get("operation_started") is True and worker.get("buffer_completed") is True
+                and worker.get("explicit_endpoint") == spec.get("native_audio_endpoints", {}).get("capture")
+                and worker.get("capture_wav_sha256") == match["capture_sha256"]
+                and supervisor.get("media_stopped_confirmed") is True
+                and supervisor.get("volume_restoration", {}).get("restored") is True,
+                "Actual bounded native receiver-capture/restoration receipts are incomplete or mismatched")
+        measured = audio_match(root / "remote-reference.wav", root / "local-reference.wav", root / match["capture_path"])
+        require(measured["decoded_seconds"] >= 1 and measured["remote_correlation"] >= 0.70
+                and measured["local_correlation"] < 0.35, "Audio fails remote match/local-loopback negative control")
+        require(receipt["started_at"] <= match.get("capture_started_at", 0) < match.get("capture_ended_at", 0)
+                <= receipt["ended_at"], "Audio capture is outside the bound live window")
+
+
+def audio_match(reference, local_reference, capture):
+    import wave
+    try:
+        import numpy as np
+    except ImportError as error:
+        raise ValueError("Audio matching requires existing numpy; no install or success fallback") from error
+
+    def pcm(path):
+        with wave.open(str(path), "rb") as stream:
+            require(stream.getsampwidth() == 2 and stream.getcomptype() == "NONE" and stream.getnchannels() in (1, 2),
+                    "Audio matcher requires actual mono/stereo PCM16 WAV")
+            rate = stream.getframerate()
+            require(8000 <= rate <= 96000 and 1 <= stream.getnframes() / rate <= 30, "Bounded 1..30-second decoded PCM required")
+            data = np.frombuffer(stream.readframes(stream.getnframes()), dtype="<i2").astype(np.float64)
+            return rate, data.reshape(-1, stream.getnchannels()).mean(axis=1)
+
+    rate, recorded = pcm(capture)
+    require(float(np.std(recorded)) > 8, "Capture is silent/near-silent")
+
+    def correlation(path):
+        sample_rate, samples = pcm(path)
+        require(sample_rate == rate, "Reference/capture sample rates differ; no guessed resampling")
+        best, n = 0.0, rate
+        centered = recorded - recorded.mean()
+        energy = np.concatenate(([0.0], np.cumsum(centered * centered)))
+        energy = energy[n:] - energy[:-n]
+        size = 1 << (len(centered) + n - 2).bit_length()
+        spectrum = np.fft.rfft(centered, size)
+        for offset in range(0, len(samples) - n + 1, n):
+            window = samples[offset:offset + n]
+            window = window - window.mean()
+            power = float(np.dot(window, window))
+            if power <= n * 64:
+                continue
+            conv = np.fft.irfft(spectrum * np.fft.rfft(window[::-1], size), size)
+            numerator = conv[n - 1:len(centered)]
+            denominator = np.sqrt(np.maximum(energy * power, 1.0))
+            score = float(np.max(np.abs(numerator) / denominator))
+            best = max(best, min(score, 1.0))
+        return best
+
+    return {"decoded_seconds": len(recorded) / rate, "remote_correlation": correlation(reference),
+            "local_correlation": correlation(local_reference)}
+
+
+def prior_e2e(ledger, root):
+    """Read the retained real r46 Tier-0 schema; never rewrite or promote it."""
+    result = {name: {"passed": False, "historical": True} for name in ("search", "message", "file")}
+    reference = ledger.get("existing_e2e", {})
+    try:
+        require(reference.get("format") == "welink-r46-tier0", "No supported retained real E2E ledger")
+        path = confined(Path(root), reference["path"])
+        require(file_hash(path) == reference["sha256"], "Retained original E2E ledger changed")
+        record = load_json(path)
+        require(record.get("run") == ledger["run_id"], "Historical E2E run mismatch")
+        actual_ids = {item["clientId"] for item in record["devices"].values()}
+        require(actual_ids == {item["client_id"] for item in ledger["config"]["clients"].values()}, "Historical E2E actors mismatch")
+        search = record["search"]
+        result["search"]["passed"] = (search.get("status") == "passed"
+            and search.get("windowsSelfMatchesApprovedPeer") is True
+            and search.get("windowsExactContactNameMatchCount") == 1
+            and search.get("windowsExpectedRecipientNameMatches") is True
+            and search.get("nonparticipantGroupExcluded") is True
+            and all(search.get(key) for key in ("rinaEvidenceReused", "windowsSelfEvidence", "windowsSearchQueryEvidence", "windowsSearchResultEvidence")))
+        message = record["message"]
+        initial, confirmation, reverse = (message[key] for key in ("initialWindowsRequest", "initialRequestConfirmation", "onlineRoundTrip"))
+        result["message"]["passed"] = (message.get("status") == "passed" and message.get("independentEndpointsUsed") is True
+            and initial.get("recipientReceiptObserved") is True and initial.get("replyObserved") is True
+            and initial.get("textSha256") == initial.get("recipientTextSha256") and bool(initial.get("textSha256"))
+            and confirmation.get("echo") == initial.get("nonce") and bool(initial.get("nonce"))
+            and confirmation.get("windowsReceivedFullReply") is True and bool(confirmation.get("windowsReceiptEvidence"))
+            and reverse.get("windowsReceivedFullRequest") is True and reverse.get("rinaReceivedFullReply") is True
+            and bool(reverse.get("windowsRequestReceiptEvidence")) and bool(reverse.get("rinaEvidence")))
+        transfer = record["file"]
+        fixture, downloaded = transfer["fixtures"]["B"], transfer["receiverDownloadReceipt"]
+        result["file"]["passed"] = (transfer.get("status") == "passed" and transfer.get("newRinaReceivedFileCardObserved") is True
+            and transfer.get("downloadCompletionObserved") is True and transfer.get("crossPeerHashMatchObserved") is True
+            and transfer.get("receiverDestinationAbsentBeforeAction") is True and bool(transfer.get("receiverReceiptPath"))
+            and downloaded.get("completionEventObserved") is True and downloaded.get("exists") is True
+            and downloaded.get("symlink") is False and downloaded.get("matchesOriginal") is True
+            and downloaded.get("sha256") == fixture.get("expectedSha256") == fixture.get("observedSource", {}).get("sha256")
+            and bool(downloaded.get("sha256")) and downloaded.get("bytes", 0) > 0
+            and downloaded.get("bytes") == fixture.get("expectedBytes") == fixture.get("observedSource", {}).get("bytes"))
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        for value in result.values():
+            value["passed"] = False
+            value["reason"] = str(error)
+    return result
+
+
+def evaluate(ledger, root, now=None):
+    now = time.time() if now is None else now
+    require(ledger.get("schema") == SCHEMA, "Unsupported ledger")
+    config = ledger["config"]
+    require(len(config["clients"]) == 2 and set(config["clients"]) == set(ledger["clients"]), "Exactly two endpoints required")
+    result = {"schema": "tier0-meeting-verdict/v1", "run_id": ledger["run_id"], "evaluated_at": now,
+              "scope": "actual two-peer membership and direction-bound decoded audio/video",
+              "clients": {}, "membership": {}, "directions": {}, "retained_local_evidence": [],
+              "meetingPassedEndToEnd": False, "allFourPassedEndToEnd": False,
+              "existingE2ERecords": ledger.get("existing_e2e", {}), "rejected_evidence": []}
+    valid = {client: [] for client in config["clients"]}
+    for client, state in ledger["clients"].items():
+        try:
+            active_identity(ledger, client, now)
+            reason = None
+        except (KeyError, TypeError, ValueError) as error:
+            reason = str(error)
+        result["clients"][client] = {"availability": state.get("availability", "unknown"), "pending": reason,
+                                     "human_step": state.get("human_step"), "retry_after": state.get("retry_after")}
+    for item in ledger.get("evidence", []):
+        try:
+            receipt, directory = read_bundle(Path(root) / item["directory"], item["sha256"])
+            if receipt.get("kind") not in ("cdp", "windows-native"):
+                local = {"id": item["id"], "kind": receipt["kind"], "client": receipt.get("client"),
+                         "peer_acceptance": False, "historical": True, "usable_live_readiness": False}
+                if receipt.get("identity"):
+                    try:
+                        current = active_identity(ledger, receipt["client"], now)
+                        require(same_identity(receipt["identity"], current)
+                                and same_identity(receipt["identity"], receipt["identity_after"]), "Local live identity changed")
+                        require(receipt.get("collector_completed") is True, "Local collection did not complete")
+                        require(0 <= now - receipt["ended_at"] <= config["max_evidence_age_seconds"], "Local live receipt expired")
+                        local["usable_live_readiness"] = True
+                    except (KeyError, TypeError, ValueError) as error:
+                        local["reason"] = str(error)
+                result["retained_local_evidence"].append(local)
+                continue
+            client = receipt["client"]
+            validate_live_bundle(receipt, ledger, client, now)
+            if client == "linux":
+                validate_linux_route(receipt, directory, config)
+            if receipt["kind"] == "cdp":
+                require("samples.json" in receipt["files"], "Missing actual receiver observations")
+                samples = load_json(directory / "samples.json")["samples"]
+                membership = validate_membership(samples, config, client)
+                require(all(receipt["started_at"] <= sample["at"] <= receipt["ended_at"] for sample in samples),
+                        "Samples outside collection window")
+                payload = samples
+            else:
+                review, frames = native_review(receipt, directory, config, client)
+                membership = review["membership"]
+                payload = (review, frames)
+            valid[client].append((receipt, directory, payload, membership, item["id"]))
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            result["rejected_evidence"].append({"id": item.get("id"), "reason": str(error)})
+    names = list(config["clients"])
+    # Pick the newest overlapping pair, not two unrelated historical successes.
+    pairs = [(a, b) for a in valid[names[0]] for b in valid[names[1]]
+             if min(a[0]["ended_at"], b[0]["ended_at"]) - max(a[0]["started_at"], b[0]["started_at"]) >= 1]
+    pair = max(pairs, key=lambda values: min(item[0]["ended_at"] for item in values), default=None)
+    chosen = dict(zip(names, pair)) if pair else {}
+    for client in names:
+        result["membership"][client] = {"passed": client in chosen,
+            "reason": None if client in chosen else "Fresh overlapping actual membership observations from both peers are required"}
+    for sender in names:
+        receiver = next(client for client in names if client != sender)
+        for kind in KINDS:
+            key = sender + "->" + receiver + ":" + kind
+            try:
+                require(pair is not None, "Both actual memberships must overlap")
+                tx, rx = chosen[sender], chosen[receiver]
+                require(tx[3]["rtc_user_id"] != rx[3]["rtc_user_id"], "Same RTC actor/local loopback")
+                if tx[0]["kind"] == "cdp":
+                    cdp_transmit(tx[2], config, sender, kind)
+                else:
+                    native_transmit(tx[0], tx[2][0], config, sender, kind)
+                if rx[0]["kind"] == "cdp":
+                    cdp_receive(rx[2], tx[3]["rtc_user_id"], kind)
+                else:
+                    native_receive(rx[0], rx[1], *rx[2], config, sender, receiver, kind)
+                result["directions"][key] = {"passed": True, "sender_evidence": tx[4], "receiver_evidence": rx[4]}
+            except (OSError, KeyError, TypeError, ValueError) as error:
+                result["directions"][key] = {"passed": False, "reason": str(error)}
+    result["meetingPassedEndToEnd"] = bool(pair) and all(item["passed"] for item in result["directions"].values())
+    result["prior_operations"] = prior_e2e(ledger, root)
+    result["allFourPassedEndToEnd"] = result["meetingPassedEndToEnd"] and all(
+        item["passed"] for item in result["prior_operations"].values())
+    return result
+
+
+def regression_samples():
+    """In-memory counterexamples, never exported as live evidence."""
+    result = []
+    for index in (0, 1):
+        stream = {"kind": "audio", "track_id": "remote-a", "ssrc": 99, "rtc_user_id": "peer",
+                  "remote": True, "binding": "hrtc-user-ssrc-receiver-track", "stats_type": "inbound-rtp",
+                  "ready_state": "live", "bytesReceived": index * 1000, "packetsReceived": index * 10,
+                  "totalAudioEnergy": index * 0.5, "totalSamplesDuration": index * 2,
+                  "transport": {"dtls_state": "connected", "pair_state": "succeeded", "nominated": True,
+                                "remote_address": "192.0.2.10"}}
+        result.append({"at": 100 + index * 2, "rtc_user_id": "self", "inbound": [stream]})
+    return result
+
+
+def regression_ledger():
+    config = {"meeting_id": "regression-room", "meeting_origin": "https://example.invalid",
+              "max_observation_age_seconds": 60, "max_evidence_age_seconds": 60,
+              "clients": {name: {"client_id": name, "participant_id": name + "-member"} for name in ("linux", "windows")}}
+    ledger = {"schema": SCHEMA, "run_id": "regression-only", "config": config, "clients": {}, "evidence": []}
+    for name in config["clients"]:
+        identity = {key: name + "-" + key for key in IDENTITY_FIELDS}
+        identity.update(client_id=name, run_id=ledger["run_id"], observed_at=100,
+                        process={"pid": 123, "start_id": name + "-start", "executable_sha256": name + "-image"},
+                        client_config_sha256=client_config_hash(config, name))
+        ledger["clients"][name] = {"availability": "online", "observation": identity}
+    return ledger
+
+
+class EvidenceRegressions(unittest.TestCase):
+    def test_actual_direction_counters(self):
+        cdp_receive(regression_samples(), "peer", "audio")
+
+    def test_wrong_peer(self):
+        with self.assertRaises(ValueError):
+            cdp_receive(regression_samples(), "unrelated", "audio")
+
+    def test_wrong_direction(self):
+        samples = regression_samples()
+        for sample in samples:
+            sample["inbound"][0]["stats_type"] = "outbound-rtp"
+        with self.assertRaises(ValueError):
+            cdp_receive(samples, "peer", "audio")
+
+    def test_local_loopback_as_peer(self):
+        samples = regression_samples()
+        for sample in samples:
+            sample["inbound"][0]["rtc_user_id"] = "self"
+        with self.assertRaises(ValueError):
+            cdp_receive(samples, "self", "audio")
+
+    def test_loopback_transport(self):
+        samples = regression_samples()
+        for sample in samples:
+            sample["inbound"][0]["transport"]["remote_address"] = "127.0.0.1"
+        with self.assertRaises(ValueError):
+            cdp_receive(samples, "peer", "audio")
+
+    def test_nonzero_bytes_without_reception(self):
+        samples = regression_samples()
+        samples[1]["inbound"] = copy.deepcopy(samples[0]["inbound"])
+        with self.assertRaises(ValueError):
+            cdp_receive(samples, "peer", "audio")
+
+    def test_silence_is_not_decoded_peer_audio(self):
+        samples = regression_samples()
+        samples[1]["inbound"][0]["totalAudioEnergy"] = 0
+        with self.assertRaises(ValueError):
+            cdp_receive(samples, "peer", "audio")
+
+    def test_track_replacement_is_not_counter_progress(self):
+        samples = regression_samples()
+        samples[1]["inbound"][0]["track_id"] = "other"
+        with self.assertRaises(ValueError):
+            cdp_receive(samples, "peer", "audio")
+
+    def test_boot_run_build_device_source_staleness(self):
+        base = {name: name for name in IDENTITY_FIELDS}
+        base["process"] = {"pid": 12, "start_id": "one", "executable_sha256": "hash"}
+        for field in IDENTITY_FIELDS:
+            stale = copy.deepcopy(base)
+            stale[field] = {"pid": 12, "start_id": "two", "executable_sha256": "hash"} if field == "process" else "changed"
+            self.assertFalse(same_identity(base, stale), field)
+
+    def test_video_requires_visible_advancing_surface(self):
+        samples = regression_samples()
+        for index, sample in enumerate(samples):
+            stream = sample["inbound"][0]
+            stream.update(kind="video", framesDecoded=10 + index * 5,
+                          surfaces=[{"element": "video:0", "visible": True, "paused": False,
+                                     "width": 320, "height": 180, "frames": 10 + index * 5}])
+        cdp_receive(samples, "peer", "video")
+        samples[1]["inbound"][0]["surfaces"][0]["visible"] = False
+        with self.assertRaises(ValueError):
+            cdp_receive(samples, "peer", "video")
+
+    def test_stale_live_receipt_after_reboot_or_build_change(self):
+        ledger = regression_ledger()
+        receipt = {"client": "linux", "run_id": ledger["run_id"], "proof_scope": "real-two-peer", "kind": "cdp",
+                   "collector_completed": True, "started_at": 101, "ended_at": 105,
+                   "identity": copy.deepcopy(ledger["clients"]["linux"]["observation"]),
+                   "identity_after": copy.deepcopy(ledger["clients"]["linux"]["observation"]),
+                   "peer_identity": copy.deepcopy(ledger["clients"]["windows"]["observation"])}
+        validate_live_bundle(receipt, ledger, "linux", 110)
+        for endpoint in ("linux", "windows"):
+            for field in ("boot_id", "build_sha256", "source_sha256", "devices_sha256"):
+                changed_ledger = copy.deepcopy(ledger)
+                changed_ledger["clients"][endpoint]["observation"][field] = "new-live-identity"
+                with self.assertRaises(ValueError, msg=endpoint + "/" + field):
+                    validate_live_bundle(receipt, changed_ledger, "linux", 110)
+
+    def test_offline_peer_does_not_freeze_other_client(self):
+        ledger = regression_ledger()
+        ledger["clients"]["linux"].update(availability="offline", human_step="old permission dialog expired", retry_after=120)
+        active_identity(ledger, "windows", 110)
+        with self.assertRaises(ValueError):
+            active_identity(ledger, "linux", 110)
+        ledger["clients"]["linux"]["availability"] = "online"
+        ledger["clients"]["linux"]["observation"]["boot_id"] = "fresh-reboot"
+        active_identity(ledger, "linux", 110)  # No obsolete permission freeze.
+
+    def test_expired_observation_cannot_be_relabelled_current(self):
+        with self.assertRaises(ValueError):
+            active_identity(regression_ledger(), "linux", 161)
+
+    def test_join_request_and_wrong_roster_are_not_membership(self):
+        config = regression_ledger()["config"]
+        samples = [{"at": 100 + index * 2, "joined": True, "room_joined": True, "connection": "CONNECTED",
+                    "meeting_id": config["meeting_id"], "origin": config["meeting_origin"],
+                    "self_participant_id": "linux-member", "session_key": "room-lifetime", "rtc_user_id": "linux-rtc",
+                    "roster": ["linux-member", "windows-member"]} for index in (0, 1)]
+        validate_membership(samples, config, "linux")
+        samples[1]["joined"] = False
+        with self.assertRaises(ValueError):
+            validate_membership(samples, config, "linux")
+        samples[1]["joined"] = True
+        samples[1]["roster"] = ["linux-member", "unrelated-member"]
+        with self.assertRaises(ValueError):
+            validate_membership(samples, config, "linux")
+
+    def test_empty_or_producer_only_evidence_never_passes_all_four(self):
+        verdict = evaluate(regression_ledger(), Path("."), now=110)
+        self.assertFalse(verdict["meetingPassedEndToEnd"])
+        self.assertFalse(verdict["allFourPassedEndToEnd"])
+        ledger = regression_ledger()
+        receipt = {"client": "linux", "run_id": ledger["run_id"], "proof_scope": "real-two-peer", "kind": "linux-local-media"}
+        with self.assertRaises(ValueError):
+            validate_live_bundle(receipt, ledger, "linux", 110)
+
+    def test_audio_correlation_recomputes_actual_pcm_and_local_control(self):
+        import tempfile
+        import wave
+        with tempfile.TemporaryDirectory(prefix="tier0-audio-regression-") as temporary:
+            paths = []
+            for frequency in (719, 1327):
+                path = Path(temporary) / (str(frequency) + ".wav")
+                with wave.open(str(path), "wb") as stream:
+                    stream.setnchannels(1); stream.setsampwidth(2); stream.setframerate(8000)
+                    stream.writeframes(b"".join(struct.pack("<h", int(6000 * math.sin(i * frequency * math.tau / 8000))) for i in range(16000)))
+                paths.append(path)
+            remote = audio_match(paths[0], paths[1], paths[0])
+            self.assertGreaterEqual(remote["remote_correlation"], 0.70)
+            self.assertLess(remote["local_correlation"], 0.35)
+            loopback = audio_match(paths[0], paths[1], paths[1])
+            self.assertLess(loopback["remote_correlation"], 0.35)
+            self.assertGreaterEqual(loopback["local_correlation"], 0.70)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    check = sub.add_parser("evaluate")
+    check.add_argument("--ledger", type=Path, required=True, help="Ledger directory, not an existing E2E summary")
+    sub.add_parser("self-test", help="Synthetic logic regression only; no live/client/media operations")
+    args = parser.parse_args()
+    if args.command == "self-test":
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(EvidenceRegressions)
+        result = unittest.TextTestRunner(verbosity=2).run(suite)
+        print(json.dumps({"scope": "synthetic-regression-only", "tests": result.testsRun,
+                          "passed": result.wasSuccessful(), "meetingPassedEndToEnd": False,
+                          "allFourPassedEndToEnd": False}))
+        return 0 if result.wasSuccessful() else 1
+    result = evaluate(load_json(args.ledger / "ledger.json"), args.ledger)
+    print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
+    return 0 if result["meetingPassedEndToEnd"] else 1
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        print("REFUSED: " + str(error), file=sys.stderr)
+        raise SystemExit(2)
