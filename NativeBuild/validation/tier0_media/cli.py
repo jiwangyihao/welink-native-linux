@@ -12,6 +12,7 @@ Each plan is single-use. Every proof/run starts and stops its own video writer;
 no old producer, readiness or post-reboot approval can authorize account launch.
 """
 import argparse
+import re
 import array
 import hashlib
 import importlib.util
@@ -117,16 +118,7 @@ def config_schema():
             "physical_or_shared_fallback": False, "automatic_permission_decisions": False}
 
 
-def prepare(args):
-    config = policy.validate_config(policy.load_json(args.config, private=True))
-    sources, native = policy.verify_inputs(config)
-    policy.require(180 <= args.expires_seconds <= 7200, "Preparation validity must be 180..7200 seconds")
-    policy.require(args.out.parent == Path(config["artifact_parent"]), "Session output must be a direct private artifact child")
-    nonce = secrets.token_hex(16)
-    identity = {"run_id": config["run_id"], "boot_id": policy.boot_id(), "config_sha256": policy.object_hash(config),
-                "source_sha256": policy.object_hash(sources), "build_sha256": policy.object_hash(native),
-                "image_sha256": policy.image_digest(config), "session_id": nonce}
-    root = Path(tempfile.mkdtemp(prefix="synthetic-", dir=config["artifact_parent"]))
+def _write_fixtures(config, nonce, root):
     samples = array.array("h")
     seed = int(hashlib.sha256((config["run_id"] + nonce).encode()).hexdigest()[:8], 16)
     # Original 12 s / 48000 Hz / mono PCM16 contract; session-coded gated tones.
@@ -155,7 +147,39 @@ def prepare(args):
             "-r", "15", "-t", "12", str(video)]
     subprocess.run(argv, env={"PATH": "/usr/bin:/bin", "LANG": "C", "HOME": config["home"]}, stdin=subprocess.DEVNULL,
                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90, check=True)
-    fixtures = {kind: {"path": str(path), "sha256": policy.digest(path)} for kind, path in (("audio", audio), ("video", video))}
+    files = {kind: {"path": str(path), "sha256": policy.digest(path)} for kind, path in (("audio", audio), ("video", video))}
+    return files, argv
+
+
+def fixtures(args):
+    policy.require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", args.run_id), "Invalid run identity")
+    policy.require(args.out.is_absolute() and args.out.parent.resolve(strict=True) == args.out.parent,
+                   "Fixture output must have an absolute canonical parent")
+    policy.require(args.ffmpeg.is_absolute() and args.ffmpeg.is_file() and os.access(args.ffmpeg, os.X_OK)
+                   and not args.ffmpeg.stat().st_mode & 0o6000, "An explicit unprivileged FFmpeg executable is required")
+    tool_hash = policy.digest(args.ffmpeg)
+    args.out.mkdir(mode=0o700)
+    nonce = secrets.token_hex(16)
+    files, argv = _write_fixtures({"run_id": args.run_id, "ffmpeg": str(args.ffmpeg), "home": str(args.out)}, nonce, args.out)
+    receipt = {"schema": "tier0-media-fixtures/v1", "run_id": args.run_id, "fixture_nonce": nonce,
+               "fixtures": files, "ffmpeg_sha256": tool_hash, "video_argv": argv,
+               "physical_capture_performed": False, "runtime_readiness": False, "peer_acceptance": False}
+    destination = args.out / "fixtures.json"
+    policy.exclusive(destination, receipt)
+    print(json.dumps({"receipt": str(destination), **receipt}, sort_keys=True))
+
+
+def prepare(args):
+    config = policy.validate_config(policy.load_json(args.config, private=True))
+    sources, native = policy.verify_inputs(config)
+    policy.require(180 <= args.expires_seconds <= 7200, "Preparation validity must be 180..7200 seconds")
+    policy.require(args.out.parent == Path(config["artifact_parent"]), "Session output must be a direct private artifact child")
+    nonce = secrets.token_hex(16)
+    identity = {"run_id": config["run_id"], "boot_id": policy.boot_id(), "config_sha256": policy.object_hash(config),
+                "source_sha256": policy.object_hash(sources), "build_sha256": policy.object_hash(native),
+                "image_sha256": policy.image_digest(config), "session_id": nonce}
+    root = Path(tempfile.mkdtemp(prefix="synthetic-", dir=config["artifact_parent"]))
+    fixtures, argv = _write_fixtures(config, nonce, root)
     identity["source_sha256"] = policy.object_hash({"files": sources, "fixtures": fixtures})
     session = {"schema": "tier0-media-session/v1", "config": config, "identity": identity,
                "expires_monotonic": time.monotonic() + args.expires_seconds, "fixtures": fixtures}
@@ -352,6 +376,10 @@ def main():
     native.add_argument("--pkg-config", default="pkg-config")
     native.add_argument("--sysroot", type=Path)
     native.add_argument("--pkg-config-libdir")
+    synthetic = sub.add_parser("fixtures", help="Generate real synthetic WAV/MP4 files offline; not a session or readiness approval")
+    synthetic.add_argument("--run-id", required=True)
+    synthetic.add_argument("--out", type=Path, required=True)
+    synthetic.add_argument("--ffmpeg", type=Path, required=True)
     prep = sub.add_parser("prepare")
     prep.add_argument("--config", type=Path, required=True)
     prep.add_argument("--out", type=Path, required=True)

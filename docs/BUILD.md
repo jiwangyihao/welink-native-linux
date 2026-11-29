@@ -369,3 +369,126 @@ Passing this check does not replace real contact-search, message, file or meetin
 acceptance in the application.
 
 The separate first-convolution numerical oracle requires `--sdk-root /absolute/path/to/pinned/HwmSdk`; its original DLL/model inputs are private and are hash-checked before use. The HTTP bridge's isolated loopback verifier requires an explicit `--electron /absolute/path/to/custom/ia32/electron` alongside `--library` and `--ffi`. Neither verifier falls back to a workstation-specific vendor/runtime directory.
+
+## Isolated synthetic media acceptance
+
+`NativeBuild/validation/tier0_media/cli.py` prepares controlled sources and a
+finite, synthetic-only Linux acceptance runtime. It is not an installed app
+launcher, a device provisioner, or a substitute for real two-peer acceptance.
+No command grants authentication or media permissions automatically.
+
+The build and offline checks do not need a client bridge or media devices:
+
+```sh
+MEDIA=NativeBuild/validation/tier0_media/cli.py
+mkdir -p .work
+BUILD_PARENT=$(mktemp -d "$PWD/.work/tier0-native-XXXXXX")
+python3 -I -B "$MEDIA" dependencies
+python3 -I -B "$MEDIA" build --out "$BUILD_PARENT/native"
+"$BUILD_PARENT/native/exact-rx-cases"
+python3 -I -B "$MEDIA" self-test
+
+FIXTURE_PARENT=$(mktemp -d "$PWD/.work/tier0-fixtures-XXXXXX")
+python3 -I -B "$MEDIA" fixtures --run-id TIER0-PREVIEW \
+  --out "$FIXTURE_PARENT/source" --ffmpeg /usr/bin/ffmpeg
+```
+
+The native build needs matching PipeWire/SPA headers and a linkable library.
+For packages extracted into a private dependency overlay, add
+`--sysroot "$DEPS" --pkg-config-libdir "$DEPS/usr/lib/x86_64-linux-gnu/pkgconfig:$DEPS/usr/share/pkgconfig"`
+to `build`; use the matching runtime library path when running its output.
+This is a pkg-config overlay, not a replacement libc/compiler sysroot. Nothing
+is downloaded or installed by the CLI. Build for the target's compatible ABI
+before deployment rather than assuming another host's binaries are portable.
+
+`fixtures` and live `prepare` use the same generator: a session-coded 12-second
+48-kHz mono PCM16 WAV and a labeled 640×360, 15-fps video with a frame counter.
+The output directory must be new. `fixtures.json` records real file hashes and
+explicitly sets runtime readiness and peer acceptance to false; it is not a
+session or launch approval. Native no-device cases model backend calls; policy
+cases exercise fail-closed decisions. Neither establishes live routing.
+
+Live preparation requires an explicitly configured non-root desktop UID, the
+original image/profile, a current X11 display/Xauthority path, an already
+provisioned exclusive-capability V4L2 loopback endpoint, and the actual native
+build. Run `config-schema` for all required fields and reviewed executable
+hashes. The runtime requires x86-64 Linux, unprivileged namespaces, Landlock
+ABI 6 or newer, seccomp and pidfds. Physical devices, shared media services and
+default/alternate-source fallback are not permitted.
+
+Use fresh absolute output paths beneath the configured private artifact root:
+
+1. `prepare --config "$PRIVATE_CONFIG" --out "$SESSION"` generates sources and
+   binds the session to the current boot, configuration, code, native build,
+   complete image and a fresh nonce.
+2. Create separate plans with `plan --session "$SESSION" --mode renderer`
+   and `--mode probe`, each with its own `--out`. `validate --plan PLAN --offline`
+   checks metadata and freshness; `renderer --plan PLAN` and `probe --plan PLAN`
+   perform the actual finite proofs. The renderer proof uses an empty profile
+   and a namespace-local test entry, not the account application's meeting UI.
+3. After inspecting the actual proofs, use `approve --session "$SESSION"`
+   with `--renderer-root`, `--probe-root`, `--out` and `--parent-verified RUN_ID`.
+   Probe collection requires a successful identity-, format- and hash-bound
+   exact PCM match; successful process termination alone is insufficient.
+4. Create a `--mode run` plan with the approval and `--cold-launch-ack RUN_ID`
+   only after normally closing the original app. Run it with `--control-stdin`.
+   Keep the control channel open; `{"command":"record","seconds":5}` requests
+   bounded exact-monitor capture and `{"command":"stop"}` requests teardown.
+5. `collect --plan PLAN --out RECEIPT` retains success or failure evidence;
+   missing or incomplete artifacts are not promoted to success.
+
+A reboot, expired session, changed source/build/image or changed device identity
+requires fresh proof. Old PID handles and approvals must not be replayed.
+Software-render flags are identical in renderer proof and account launch;
+disabling namespace, seccomp or GPU sandboxing is not a recovery procedure.
+Real peer membership and direction-bound received audio/video remain separate
+acceptance requirements even when every local check passes.
+
+### Two-peer evidence and resumable work
+
+`NativeBuild/validation/run_tier0_meeting.py` manages immutable evidence bundles
+and a resumable ledger. It does not automate login, permission decisions or Join.
+Start with `config-schema`: the production configuration needs actual conference,
+participant, source and non-default device identities. Do not invent them just
+to initialize a live acceptance run; offline fixture and regression commands do
+not require a live conference.
+
+```sh
+python3 -B NativeBuild/validation/verify_tier0_meeting.py self-test
+LEDGER_PARENT=$(mktemp -d "$PWD/.work/tier0-ledger-XXXXXX")
+python3 -B NativeBuild/validation/run_tier0_meeting.py offline-scenario \
+  --out "$LEDGER_PARENT/scenario"
+python3 -B NativeBuild/validation/run_tier0_meeting.py config-schema
+```
+
+For a configured real run, `init --config CONFIG --ledger NEW_DIR --offline linux
+--existing-e2e ORIGINAL.json` retains the original search/message/file receipts
+without rewriting them. `commands` emits concrete bounded helper argv but does
+not execute media. After `prepare`, `bind-media-session` binds the newly generated
+Linux source hashes; `reconfigure` invalidates only affected client bindings.
+Run `observe` on each actual client, then `update` its ledger observation.
+`pending` records an offline or blocked step without freezing work on the other
+client. Unknown availability is not evidence that a client is offline.
+
+`request` and `collect` use an explicitly bound existing CDP target or the native
+Windows HWND. The native PowerShell collector checks PID, process start, image
+hash and HWND ownership, saves two real PrintWindow captures and UIA observations,
+and sends no input or focus requests. It opens no media devices and has no
+whole-desktop fallback. `ingest` preserves the resulting bundle and `status`
+evaluates it; successful collection alone is not meeting membership.
+
+Native images need an actual source/roster review bound to the retained bytes.
+`attach-native-audio` measures actual captured PCM against remote and local
+controls; `review-native` creates a new reviewed bundle rather than changing the
+original captures. `retain-windows-inspection` can retain a real no-Start native
+initialization failure without retrying devices or claiming that application
+capture was tested. Producer, local loopback and fixture evidence never become
+peer evidence. A denied or absent capture remains incomplete.
+
+Pair selection uses overlapping actual roster/frame observations, not broad
+collection envelopes. All four audio/video directions require the correct peer,
+source, current identities and received signal or visible advancing surface.
+`allFourPassedEndToEnd` additionally requires supported retained real search,
+message and file evidence. Compilation, local checks and submitted Join requests
+cannot satisfy those gates.
+

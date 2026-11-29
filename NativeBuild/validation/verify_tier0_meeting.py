@@ -99,7 +99,9 @@ def read_bundle(directory, expected_hash=None):
 
 def active_identity(ledger, client, now):
     state = ledger["clients"][client]
-    require(state.get("availability") == "online", "Client offline: pending deployment/peer step")
+    availability = state.get("availability")
+    require(availability == "online", "Client offline: pending deployment/peer step" if availability == "offline"
+            else "Client availability not yet observed: actual host metadata required")
     observation = state.get("observation")
     identity_key(observation)
     require(observation["run_id"] == ledger["run_id"], "Run identity changed")
