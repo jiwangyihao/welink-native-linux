@@ -55,6 +55,13 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def copy_runtime_file(source, destination):
+    # Persistent staging retains executable bits, never setuid/setgid or xattrs.
+    shutil.copyfile(source, destination)
+    os.chmod(destination, stat.S_IMODE(Path(source).stat().st_mode) & 0o777)
+    return destination
+
+
 def load_module(name):
     spec = importlib.util.spec_from_file_location('host_live_' + name, HERE / (name + '.py'))
     module = importlib.util.module_from_spec(spec)
@@ -182,6 +189,15 @@ def namespace_root(args):
     mount('/sys', '/sys')
     mount(stage / 'image', '/image')
     mount(stage / 'image/resources/app', '/payload')
+    # The only privileged helper inode lives on this namespace's tmpfs root.
+    # The retained host staging copy is always ordinary 0755, including failures.
+    helper_directory = root / 'sandbox'
+    helper_directory.mkdir(mode=0o700)
+    private_helper = helper_directory / 'chrome-sandbox'
+    shutil.copyfile(stage / 'image/chrome-sandbox', private_helper)
+    os.chown(private_helper, 0, 0)
+    os.chmod(private_helper, 0o4755)
+    mount(private_helper, '/image/chrome-sandbox')
     mount(stage / 'testapp', '/image/resources/app')
     for name in ('deps', 'native', 'code'):
         mount(stage / name, '/' + name)
@@ -223,7 +239,14 @@ def namespace_root(args):
                         observation['processes'][role] = {**identity(pid), 'status': fields,
                             'namespaces': {name: os.readlink(f'/proc/{pid}/ns/{name}') for name in ('mnt', 'user', 'pid', 'net', 'ipc')}}
                     helper = Path('/image/chrome-sandbox').stat()
-                    observation['helper'] = {'uid': helper.st_uid, 'gid': helper.st_gid, 'mode': oct(stat.S_IMODE(helper.st_mode)), 'sha256': digest('/image/chrome-sandbox')}
+                    helper_mount = next(line for line in Path('/proc/self/mountinfo').read_text().splitlines()
+                                        if line.split()[4] == '/image/chrome-sandbox')
+                    helper_filesystem = helper_mount.split(' - ', 1)[1].split()[0]
+                    require(helper_filesystem == 'tmpfs' and helper.st_uid == 0 and stat.S_IMODE(helper.st_mode) == 0o4755,
+                            'Privileged sandbox helper is not confined to namespace-private tmpfs')
+                    observation['helper'] = {'uid': helper.st_uid, 'gid': helper.st_gid, 'mode': oct(stat.S_IMODE(helper.st_mode)),
+                        'sha256': digest('/image/chrome-sandbox'), 'filesystem': helper_filesystem, 'mountInfo': helper_mount,
+                        'device': helper.st_dev, 'inode': helper.st_ino, 'namespacePrivateTmpfs': True}
                     save(proof, observation)
                 except Exception as error:
                     save(proof, {'error': str(error)})
@@ -348,9 +371,9 @@ def outer(args):
     stage.mkdir(mode=0o755)
     for name in ('state', 'config', 'home'):
         (out / name).mkdir(mode=0o700)
-    shutil.copytree(image, stage / 'image', symlinks=True)
-    shutil.copytree(deps, stage / 'deps', symlinks=True)
-    shutil.copytree(native, stage / 'native', symlinks=True)
+    shutil.copytree(image, stage / 'image', symlinks=True, copy_function=copy_runtime_file)
+    shutil.copytree(deps, stage / 'deps', symlinks=True, copy_function=copy_runtime_file)
+    shutil.copytree(native, stage / 'native', symlinks=True, copy_function=copy_runtime_file)
     (stage / 'code').mkdir()
     for name in ('host_live.py', 'host_sdk.cjs', 'graph.py'):
         shutil.copyfile(HERE / name, stage / 'code' / name)
@@ -369,12 +392,6 @@ def outer(args):
             if not p.is_symlink():
                 mode = stat.S_IMODE(p.stat().st_mode)
                 os.chmod(p, mode | 0o444 | (0o111 if mode & 0o111 else 0))
-    # Do not change the sealed image's helper, ownership or directory modes.
-    # Namespace sandboxing is retained; a private copy also keeps the packaged
-    # helper's correct metadata for Chromium builds that select that route.
-    sandbox = stage / 'image/chrome-sandbox'
-    os.chown(sandbox, 0, 0)
-    os.chmod(sandbox, 0o4755)
     fixture_root = out / 'fixtures'
     fixture_root.mkdir(mode=0o700)
     nonce = secrets.token_hex(16)
@@ -468,9 +485,17 @@ def outer(args):
                 except FileNotFoundError:
                     pass
         result['cleanup']['ownedUidSurvivors'] = survivors
+        staged_helper = stage / 'image/chrome-sandbox'
+        helper_status = staged_helper.stat()
+        result['cleanup']['hostStagedSandbox'] = {'path': str(staged_helper), 'uid': helper_status.st_uid,
+            'gid': helper_status.st_gid, 'mode': oct(stat.S_IMODE(helper_status.st_mode)),
+            'privilegedBitsAbsent': not bool(helper_status.st_mode & 0o6000), 'sha256': digest(staged_helper),
+            'namespaceHelperAbsentOnHost': not (stage / 'root/sandbox/chrome-sandbox').exists()}
         result['cleanup']['hostModulesAfter'] = Path('/proc/modules').read_text()
         result['success'] = (result['success'] and not survivors and result['cleanup'].get('vivid', {}).get('moduleAbsent', not loaded)
-                             and not result['cleanup'].get('introducedModules', {}).get('remaining'))
+                             and not result['cleanup'].get('introducedModules', {}).get('remaining')
+                             and result['cleanup']['hostStagedSandbox']['privilegedBitsAbsent']
+                             and result['cleanup']['hostStagedSandbox']['namespaceHelperAbsentOnHost'])
         save(out / 'result.json', result)
     print(json.dumps({'out': str(out), 'success': result['success'], 'error': result.get('error'), 'namespaceExit': result.get('namespaceExit')}))
     return 0 if result['success'] else 1
