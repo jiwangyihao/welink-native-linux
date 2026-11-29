@@ -492,3 +492,94 @@ source, current identities and received signal or visible advancing surface.
 message and file evidence. Compilation, local checks and submitted Join requests
 cannot satisfy those gates.
 
+### Real SDK proof on an isolated development host
+
+`tier0_media/host_live.py` runs the unchanged packaged HRTC SDK and its packaged
+output-selection helper against a private PipeWire/Pulse graph and a uniquely
+owned virtual V4L2 endpoint. It is not a replacement `getUserMedia` demo. Root
+constructs the isolated desktop/namespaces; SDK, audio and display processes run
+as the dedicated non-root test UID with no effective capabilities.
+
+```sh
+sudo python3 -I -B NativeBuild/validation/tier0_media/host_live.py \
+  --image "$IMAGE" --deps "$PRIVATE_MATCHING_RUNTIME" \
+  --build "$TARGET_NATIVE_BUILD" --out "$NEW_HOST_EVIDENCE_DIR"
+```
+
+The host runner requires the exact-kernel signed virtual video backend and its
+runtime dependencies; it must refuse a pre-existing endpoint rather than take
+it over. Its vivid frames are kernel-generated synthetic input, not the MP4
+fixture. Actual SDK track settings, changing frames, captured PCM and private RX
+monitor evidence establish the local route. Ordinary SDK DSP means audio is
+measured by waveform correlation, not falsely reported as pre-DSP byte equality.
+
+This host can use the existing root-unshare → non-root UID → protected packaged
+SUID-helper sandbox pattern. The observed main process may have NNP=0; renderer
+NNP=1, seccomp, capabilities and namespace separation must be measured directly.
+That result does not relax the separate target bwrap/NNP approval requirements.
+Temporary privileged copies must be retired without changing the sealed image;
+profiles and raw proof artifacts are retained. No account consent, enterprise
+admission, rina V4L2-loopback qualification or peer reception is inferred.
+
+## Private candidate deployment and installation rehearsal
+
+`Packaging/deploy_candidate.py` is for an explicitly approved local candidate,
+not the signed public release channel. Supply its exact SHA256 out of band; the
+tool never discovers a substitute package. It accepts only the ordinary WeLink
+amd64 package, verifies package/seed/build identity, freezes and verifies the
+source-tools archive before safe extraction, and rejects writable ancestry,
+links, duplicate members and archive traversal.
+
+```sh
+python3 -I -B Packaging/deploy_candidate.py inspect \
+  --package "$CANDIDATE_DEB" --package-sha256 "$APPROVED_PACKAGE_SHA256"
+
+# Run as the approved desktop user, not root. WORK must be a new private
+# directory beneath that user's canonical HOME. The expected identity is an
+# approved target, not a value guessed from whichever machine runs the command.
+python3 -I -B Packaging/deploy_candidate.py deploy \
+  --package "$CANDIDATE_DEB" --package-sha256 "$APPROVED_PACKAGE_SHA256" \
+  --tools-archive "$SOURCE_TOOLS" --tools-sha256 "$APPROVED_TOOLS_SHA256" \
+  --expected-host "$APPROVED_HOST" --expected-uid "$APPROVED_UID" \
+  --work "$NEW_PRIVATE_WORK" --install-package --accept-vendor-terms \
+  --vendor-installer "$VENDOR_INSTALLER" --hrtc-bundle "$HRTC_BUNDLE" \
+  --background-archive "$BACKGROUND_ARCHIVE" --background-license "$BACKGROUND_LICENSE"
+```
+
+Pass `--accept-vendor-terms` only with the existing lawful-input authorization.
+The exact offline input options are optional when authorized acquisition/cache
+use is intended. `--profile` may select an explicitly approved native profile;
+no cross-product migration is attempted. Package installation uses noninteractive
+sudo/apt with removals and downgrade disallowed. User-image setup calls the
+existing packaged installer with `--no-launch --no-gui`, preserving its profile
+gate, backup/activation transaction and desktop-default behavior.
+
+Success requires a full installed-image verification, including an already
+installed same-version image. A matching version string alone is not success.
+`deployment.json` retains the actual boot, package, staging and installation
+result, but always leaves runtime readiness and peer acceptance false. Build
+the staged native helpers for the target ABI and obtain fresh media proofs
+before starting the account app in the acceptance boundary.
+
+`Packaging/verify_candidate_install.py` exercises the real package's offline
+user-image installation in new mount/PID/network namespaces and a fresh HOME:
+
+```sh
+sudo python3 -I -B Packaging/verify_candidate_install.py \
+  --package "$CANDIDATE_DEB" --package-sha256 "$APPROVED_PACKAGE_SHA256" \
+  --offline-archives "$PINNED_ARCHIVE_DIRECTORY" --out "$NEW_REHEARSAL_DIR" \
+  --user "$EXISTING_NONROOT_TEST_USER"
+```
+
+It does not register a host system package or start the application. It uses the
+real protected sandbox-copy path and exact upstream inputs, then checks complete
+image integrity, preserved profile/defaults and rejection of controlled
+same-version corruption. The test profile is synthetic and all proof artifacts
+remain separate from actual account data.
+
+After the rehearsal exits, only exact-hash, single-link, root-owned sandbox
+helper copies beneath its private output directory lose setuid/setgid bits.
+Original packages and finalized images are not modified. The retained test HOME
+is evidence, not a pre-approved runnable installation; a new sandbox setup is
+required before any later runtime use.
+
