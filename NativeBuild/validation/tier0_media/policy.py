@@ -260,3 +260,18 @@ def load_session(path):
 def verify_receipt_identity(value, identity, expires):
     check_fresh(value.get("identity"), expires, expected=identity)
     require(value.get("success") is True and value.get("cleanup_survivors", []) == [], "Receipt is incomplete or cleanup failed")
+
+
+def probe_match_passed(match, capture, identity, fixture_sha256):
+    """Capture completion alone cannot establish an exact synthetic probe pass."""
+    if not isinstance(match, dict) or not isinstance(capture, dict):
+        return False
+    return (capture.get("exit_verified") is True and
+            match.get("identity") == capture.get("identity") == identity and
+            match.get("exact_stereo_match") is True and is_hash(fixture_sha256) and
+            match.get("fixture_sha256") == fixture_sha256 and is_hash(capture.get("sha256")) and
+            match.get("capture_sha256") == capture["sha256"] and
+            type(match.get("frames")) is int and 0 < match["frames"] <= 30 * 48000 and
+            match["frames"] == capture.get("frames") and match.get("rate") == capture.get("rate") == 48000 and
+            match.get("channels") == capture.get("channels") == 2 and
+            type(match.get("sample_offset")) is int and 0 <= match["sample_offset"] < 576000)

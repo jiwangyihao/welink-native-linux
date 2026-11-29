@@ -139,6 +139,18 @@ def main():
         changed[key] = "b" * (32 if key == "session_id" else 64)
         rejects(lambda: policy.check_fresh(changed, 160, identity, boot, 100))
         count += 1
+    capture = {"identity": identity, "exit_verified": True, "sha256": "c" * 64,
+               "frames": 240000, "rate": 48000, "channels": 2}
+    match = {"identity": identity, "exact_stereo_match": True, "capture_sha256": capture["sha256"],
+             "fixture_sha256": "d" * 64, "frames": 240000, "rate": 48000, "channels": 2, "sample_offset": 5120}
+    check(policy.probe_match_passed(match, capture, identity, "d" * 64), "Complete bound exact-match result rejected")
+    count += 1
+    for bad_match in (None, {**match, "exact_stereo_match": False}, {**match, "identity": {**identity, "session_id": "b" * 32}},
+                      {**match, "capture_sha256": "e" * 64}, {**match, "fixture_sha256": "e" * 64},
+                      {**match, "frames": 1}):
+        check(not policy.probe_match_passed(bad_match, capture, identity, "d" * 64),
+              "Completed capture without a successful identity/hash-bound match became a probe pass")
+        count += 1
     with tempfile.TemporaryDirectory(prefix="tier0-offline-cases-") as directory:
         root = Path(directory)
         os.chmod(root, 0o700)

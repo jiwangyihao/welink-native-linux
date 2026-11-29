@@ -302,6 +302,7 @@ def collect(args):
             path = capture_path(root, graph["capture"])
             policy.require(policy.digest(path) == graph["capture"]["sha256"], "Graph capture changed")
             graph["capture"]["host_path"] = str(path)
+    fixture_match = retained("state/fixture-match.json") if value["mode"] == "probe" else None
     artifacts = {}
     for path in sorted(root.rglob("*")):
         if path.is_file():
@@ -309,9 +310,13 @@ def collect(args):
     success = not missing and all(record.get("success") is True and record.get("cleanup_survivors", []) == []
                                   for record in records.values())
     success = success and (graph is None or graph["closed"].get("ok") is True and graph["capture"].get("exit_verified") is True)
+    if value["mode"] == "probe":
+        success = success and policy.probe_match_passed(fixture_match, graph["capture"], value["identity"],
+                                                        session["fixtures"]["audio"]["sha256"])
     receipt = {"schema": "tier0-media-receipt/v1", "identity": value["identity"], "mode": value["mode"], "success": success,
                "local_synthetic_only": True, "peer_acceptance": False, "plan_sha256": policy.digest(args.plan),
-               "run_root": str(root), **records, "graph": graph, "artifacts": artifacts, "missing_artifacts": missing}
+               "run_root": str(root), **records, "graph": graph, "fixture_match": fixture_match,
+               "artifacts": artifacts, "missing_artifacts": missing}
     policy.exclusive(args.out, receipt)
     print(json.dumps({"receipt": str(args.out), "success": success, "identity": value["identity"], "peer_acceptance": False}, sort_keys=True))
 
