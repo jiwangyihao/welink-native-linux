@@ -137,7 +137,7 @@ def process_identity(pid):
         stat = (proc / "stat").read_text()
         fields = stat[stat.rfind(")") + 2:].split()
         value = {"pid": pid, "start_id": fields[19], "executable": str((proc / "exe").resolve(strict=True)),
-                 "uid": proc.stat().st_uid}
+                 "uid": proc.stat().st_uid, "network_namespace": os.readlink(proc / "ns/net")}
     else:
         raise ValueError("Only the actual Linux and Windows observation paths are implemented")
     value["executable_sha256"] = verify.file_hash(value["executable"])
@@ -348,11 +348,13 @@ def bundle_receipt(root, request, kind, before, after, started, ended, completed
     return receipt
 
 
-def require_cdp_owner(endpoint, pid):
+def require_cdp_owner(endpoint, pid, expected_netns=None):
     url = urlparse(endpoint)
     verify.require(url.scheme == "http" and url.hostname in ("127.0.0.1", "::1") and url.port
                    and url.path in ("", "/") and not url.username and not url.query and not url.fragment,
                    "Use an explicit numeric loopback CDP origin; no relay, localhost ambiguity or debug-port launch")
+    binding = {"schema": "tier0-cdp-binding/v1", "endpoint": endpoint, "listener_pid": pid,
+               "platform": "windows" if sys.platform == "win32" else "linux"}
     if sys.platform == "win32":
         rows = ps_json("$ErrorActionPreference='Stop'; @(Get-NetTCPConnection -State Listen -LocalPort " + str(url.port)
                        + " | Select-Object LocalAddress,OwningProcess) | ConvertTo-Json -Compress")
@@ -361,6 +363,8 @@ def require_cdp_owner(endpoint, pid):
                        "CDP listener is not owned by the observed app PID")
     else:
         proc = Path("/proc") / str(pid)
+        binding["network_namespaces"] = verify.require_collector_netns(
+            os.readlink("/proc/self/ns/net"), os.readlink(proc / "ns/net"), expected_netns)
         inodes = set()
         wanted_address = "0100007F" if url.hostname == "127.0.0.1" else "00000000000000000000000001000000"
         table = proc / "net" / ("tcp" if url.hostname == "127.0.0.1" else "tcp6")
@@ -378,6 +382,7 @@ def require_cdp_owner(endpoint, pid):
             if target.startswith("socket:["):
                 owned.add(target[8:-1])
         verify.require(bool(owned & inodes), "CDP listener is not owned by the exact observed app PID/net namespace")
+    return binding
 
 
 def approve_media(args):
@@ -438,7 +443,6 @@ def collect(request_path, root):
     tools = config["clients"][client]["tools"]
     if request["collector"] == "cdp":
         verify.require(tools.get("node"), "Explicit existing Node >=22 required")
-        require_cdp_owner(request["cdp"], before["process"]["pid"])
         source = HERE / "tier0_meeting_collect.cjs"
         argv = [tools["node"], str(source), "--request", str(root / "request.json"), "--out", str(root / "samples.json")]
     elif request["collector"] == "windows-native":
@@ -454,6 +458,12 @@ def collect(request_path, root):
     try:
         if client == "linux":
             collect_linux_route(config, root, "before")
+        if request["collector"] == "cdp":
+            # The graph snapshot survives refusal. The listener's /proc table
+            # is relevant only when the child will inherit that same netns.
+            binding = require_cdp_owner(request["cdp"], before["process"]["pid"],
+                                        before["process"].get("network_namespace"))
+            new_json(root / "cdp-binding.json", binding)
         with (root / "collector.log").open("xb") as stream:
             process = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
                                      timeout=request["seconds"] + 40, check=False)
@@ -467,9 +477,11 @@ def collect(request_path, root):
         if client == "linux":
             collect_linux_route(config, root, "after")
         if not verify.same_identity(before, after):
-            completed = False; error = "Identity changed during collector window"
+            completed = False
+            error = (error + "; " if error else "") + "Identity changed during collector window"
     except (OSError, ValueError, subprocess.SubprocessError) as failure:
-        after = {}; completed = False; error = str(failure)
+        after = {}; completed = False
+        error = (error + "; " if error else "") + "Post-collection observation: " + str(failure)
     return bundle_receipt(root, request, request["collector"], before, after, started, ended, completed,
                           error=error, collector_sha256=verify.file_hash(source))
 

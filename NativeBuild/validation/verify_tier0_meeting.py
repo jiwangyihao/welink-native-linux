@@ -116,7 +116,8 @@ def validate_live_bundle(receipt, ledger, client, now):
     require(receipt.get("client") == client and receipt.get("run_id") == ledger["run_id"], "Wrong run/client")
     require(receipt.get("proof_scope") == "real-two-peer", "Local/regression evidence is not peer proof")
     require(receipt.get("kind") in ("cdp", "windows-native"), "Producer/local capture is not a receiver")
-    require(receipt.get("collector_completed") is True, "Collector failed; retained partial artifacts are not acceptance")
+    require(receipt.get("collector_completed") is True,
+            "Collector failed; partial artifacts are not acceptance: " + str(receipt.get("error") or "completion not observed"))
     own = active_identity(ledger, client, now)
     require(same_identity(receipt["identity"], own), "Stale boot/run/build/device/source evidence")
     require(same_identity(receipt["identity"], receipt["identity_after"]), "Identity changed during collection")
@@ -128,6 +129,30 @@ def validate_live_bundle(receipt, ledger, client, now):
     require(same_identity(receipt["peer_identity"], active_identity(ledger, peer, now)),
             "Peer reboot/run/build/device/source changed")
     return peer
+
+
+def require_collector_netns(collector, listener, expected):
+    values = (collector, listener, expected)
+    require(all(isinstance(value, str) and value.startswith("net:[") and value.endswith("]")
+                and value[5:-1].isdigit() for value in values)
+            and collector == listener == expected,
+            "CDP_NAMESPACE_MISMATCH: collector=" + str(collector) + ", listener=" + str(listener) + ", expected=" + str(expected))
+    return {"collector": collector, "listener": listener, "expected": expected}
+
+
+def validate_cdp_provenance(receipt, root, observations):
+    require("cdp-binding.json" in receipt["files"] and "request.json" in receipt["files"], "Missing actual CDP listener binding")
+    binding = load_json(root / "cdp-binding.json")
+    request = load_json(root / "request.json")
+    process = receipt["identity"]["process"]
+    require(binding.get("schema") == "tier0-cdp-binding/v1" and binding.get("endpoint") == request.get("cdp")
+            and binding.get("listener_pid") == process["pid"] and binding.get("platform") == receipt["client"]
+            and observations.get("target_id") == request.get("target_id"), "CDP target/listener provenance mismatch")
+    if receipt["client"] == "linux":
+        namespaces = binding.get("network_namespaces", {})
+        checked = require_collector_netns(namespaces.get("collector"), namespaces.get("listener"), process.get("network_namespace"))
+        require(namespaces == checked and observations.get("network_namespaces") == checked,
+                "CDP_NAMESPACE_MISMATCH: actual Node collector did not retain the checked listener namespace")
 
 
 def validate_linux_route(receipt, root, config):
@@ -599,7 +624,9 @@ def evaluate(ledger, root, now=None):
                 validate_linux_route(receipt, directory, config)
             if receipt["kind"] == "cdp":
                 require("samples.json" in receipt["files"], "Missing actual receiver observations")
-                samples = load_json(directory / "samples.json")["samples"]
+                observations = load_json(directory / "samples.json")
+                validate_cdp_provenance(receipt, directory, observations)
+                samples = observations["samples"]
                 membership = validate_membership(samples, config, client)
                 require(all(receipt["started_at"] <= sample["at"] <= receipt["ended_at"] for sample in samples),
                         "Samples outside collection window")
@@ -932,6 +959,35 @@ class EvidenceRegressions(unittest.TestCase):
             path.write_bytes(b"not a WAV")
             with self.assertRaises(ValueError):
                 audio_match(path, path, path)
+
+    def test_identical_loopback_address_in_different_netns_is_not_the_app(self):
+        caller = {"endpoint": "http://127.0.0.1:9222", "namespace": "net:[100]"}
+        app = {"endpoint": "http://127.0.0.1:9222", "namespace": "net:[200]"}
+        self.assertEqual(caller["endpoint"], app["endpoint"])
+        with self.assertRaisesRegex(ValueError, "CDP_NAMESPACE_MISMATCH"):
+            require_collector_netns(caller["namespace"], app["namespace"], app["namespace"])
+        with self.assertRaisesRegex(ValueError, "CDP_NAMESPACE_MISMATCH"):
+            require_collector_netns(app["namespace"], app["namespace"], caller["namespace"])
+        self.assertEqual(require_collector_netns(app["namespace"], app["namespace"], app["namespace"]),
+                         {"collector": app["namespace"], "listener": app["namespace"], "expected": app["namespace"]})
+
+    def test_node_collector_namespace_must_match_retained_listener_binding(self):
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="tier0-cdp-provenance-") as temporary:
+            root = Path(temporary)
+            request = {"cdp": "http://127.0.0.1:9222", "target_id": "actual-target"}
+            namespaces = require_collector_netns("net:[200]", "net:[200]", "net:[200]")
+            binding = {"schema": "tier0-cdp-binding/v1", "endpoint": request["cdp"], "listener_pid": 123,
+                       "platform": "linux", "network_namespaces": namespaces}
+            (root / "request.json").write_bytes(canonical(request))
+            (root / "cdp-binding.json").write_bytes(canonical(binding))
+            receipt = {"client": "linux", "files": {"request.json": "regression", "cdp-binding.json": "regression"},
+                       "identity": {"process": {"pid": 123, "network_namespace": "net:[200]"}}}
+            observations = {"target_id": "actual-target", "network_namespaces": namespaces}
+            validate_cdp_provenance(receipt, root, observations)
+            observations["network_namespaces"] = {"collector": "net:[100]", "listener": "net:[200]", "expected": "net:[200]"}
+            with self.assertRaisesRegex(ValueError, "CDP_NAMESPACE_MISMATCH"):
+                validate_cdp_provenance(receipt, root, observations)
 
 
 def main():

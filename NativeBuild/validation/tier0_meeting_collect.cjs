@@ -166,17 +166,47 @@ async function sampleVendor() {
   base.at = Date.now() / 1000;
   return base;
 }
+function requireNamespaceMatch(collector, listener, expected) {
+  need([collector, listener, expected].every(value => typeof value === 'string' && /^net:\[\d+\]$/.test(value)) &&
+    collector === listener && listener === expected,
+    'CDP_NAMESPACE_MISMATCH: collector=' + collector + ', listener=' + listener + ', expected=' + expected);
+  return {collector, listener, expected};
+}
+function observedNamespaces(request) {
+  if (process.platform !== 'linux') return null;
+  const identity = request.identity?.process;
+  need(Number.isSafeInteger(identity?.pid) && identity.pid > 0, 'Explicit observed listener PID required');
+  return requireNamespaceMatch(fs.readlinkSync('/proc/self/ns/net'),
+    fs.readlinkSync('/proc/' + identity.pid + '/ns/net'), identity.network_namespace);
+}
+function namespaceRegressions() {
+  const assert = require('node:assert/strict');
+  // Both hypothetical listeners have precisely the same loopback address and
+  // port. Only namespace identity decides whether that address is the app's.
+  const caller = {endpoint:'http://127.0.0.1:9222', namespace:'net:[100]'};
+  const app = {endpoint:'http://127.0.0.1:9222', namespace:'net:[200]'};
+  assert.equal(caller.endpoint, app.endpoint);
+  assert.throws(() => requireNamespaceMatch(caller.namespace, app.namespace, app.namespace), /CDP_NAMESPACE_MISMATCH/);
+  assert.throws(() => requireNamespaceMatch(app.namespace, app.namespace, caller.namespace), /CDP_NAMESPACE_MISMATCH/);
+  assert.deepEqual(requireNamespaceMatch(app.namespace, app.namespace, app.namespace),
+    {collector:app.namespace, listener:app.namespace, expected:app.namespace});
+  console.log(JSON.stringify({scope:'namespace-policy-only', cases:3, ports_opened:false,
+    meetingPassedEndToEnd:false, allFourPassedEndToEnd:false}));
+}
+
 async function main() {
+  if (process.argv.length === 3 && process.argv[2] === '--self-test-netns') return namespaceRegressions();
   const args = argsOf(process.argv.slice(2));
   const request = JSON.parse(fs.readFileSync(args['--request'], 'utf8'));
   need(request.schema === 'tier0-meeting-request/v1' && request.collector === 'cdp', 'Wrong collector request');
   need(Number.isFinite(request.seconds) && request.seconds >= 1 && request.seconds <= 30, 'Finite 1..30 second collection required');
   const endpoint = new URL(request.cdp);
-  need(endpoint.protocol === 'http:' && ['127.0.0.1','[::1]','localhost'].includes(endpoint.hostname),
+  need(endpoint.protocol === 'http:' && ['127.0.0.1','[::1]'].includes(endpoint.hostname),
     'Explicit loopback CDP only; no remote relay/automatic debug-port launch');
   need(endpoint.pathname === '/' && !endpoint.username && !endpoint.password && !endpoint.search && !endpoint.hash,
     'CDP endpoint must be a bare loopback origin');
-  const response = await fetch(new URL('/json/list', endpoint), {signal:AbortSignal.timeout(5000)});
+  observedNamespaces(request); // Before the first network operation, not just after observing a target.
+  const response = await fetch(new URL('/json/list', endpoint), {signal:AbortSignal.timeout(5000), redirect:'error'});
   need(response.ok, 'CDP target inventory unavailable');
   const targets = await response.json();
   const target = need(targets.find(item => item.id === request.target_id), 'Exact requested CDP target is absent; no guessed target');
@@ -184,6 +214,7 @@ async function main() {
   const socketUrl = new URL(need(target.webSocketDebuggerUrl, 'Target cannot expose read-only CDP'));
   need(socketUrl.protocol === 'ws:' && socketUrl.hostname === endpoint.hostname && socketUrl.port === endpoint.port,
     'CDP target redirected away from the explicitly supplied local endpoint');
+  observedNamespaces(request); // Recheck before the WebSocket connection as well.
   const cdp = await connect(socketUrl.href), group = 'tier0-observe-' + crypto.randomUUID();
   try {
     const vendor = await vendorObject(cdp, group), samples = [];
@@ -199,6 +230,7 @@ async function main() {
       'Meeting document changed during observation');
     fs.writeFileSync(args['--out'], JSON.stringify({schema:'tier0-hrtc-samples/v1',
       collector:'existing-v8-closure/read-only-hrtc', target_id:request.target_id, samples,
+      network_namespaces:observedNamespaces(request),
       peer_acceptance:false, mutations:false}, null, 2) + '\n', {flag:'wx', mode:0o600});
   } finally {
     try { await cdp.call('Runtime.releaseObjectGroup', {objectGroup:group}); } finally { cdp.socket.close(); }
