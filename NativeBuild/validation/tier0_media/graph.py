@@ -159,6 +159,14 @@ def configure(plan):
     ARTIFACT_PARENT = Path(plan['config']['artifact_parent'])
     FIXTURE_HASH, VERIFIER_SOURCE_HASH = (plan['sha256'][key] for key in ('fixture', 'verifier_source'))
     ENV.update(HOME=plan['config']['home'], USER=plan['config']['user'], LOGNAME=plan['config']['user'])
+    # A privately extracted matching distribution is an explicit host-proof input,
+    # never an inherited LD_LIBRARY_PATH or a system installation/fallback.
+    if plan.get('pipewire_sysroot'):
+        sysroot = Path(plan['pipewire_sysroot'])
+        require(sysroot.is_absolute() and sysroot.resolve(strict=True) == sysroot, 'canonical PipeWire sysroot required')
+        lib = sysroot / 'usr/lib/x86_64-linux-gnu'
+        ENV.update(LD_LIBRARY_PATH=str(lib), PIPEWIRE_MODULE_DIR=str(lib / 'pipewire-0.3'),
+                   SPA_PLUGIN_DIR=str(lib / 'spa-0.2'))
 
 
 class BoundaryError(RuntimeError):
@@ -409,7 +417,8 @@ class Graph:
                    channel_policy='fixture MONO duplicated FL/FR; app MONO capture selects identical TX FL; playback MONO duplicates FL/FR')
         os.set_blocking(sys.stdin.fileno(), False)
         self.selector.register(sys.stdin, selectors.EVENT_READ, 'parent')
-        Child(self, 'core', ['/usr/bin/pipewire', '-c', str(ROOT / 'config/private-server.conf')],
+        pipewire = str(Path(self.plan['pipewire_sysroot']) / 'usr/bin/pipewire') if self.plan.get('pipewire_sysroot') else '/usr/bin/pipewire'
+        Child(self, 'core', [pipewire, '-c', str(ROOT / 'config/private-server.conf')],
               extra_env={'PIPEWIRE_CONFIG_NAME': str(ROOT / 'config/private-server.conf'), 'PIPEWIRE_DAEMON': 'true'})
 
     def startup(self):
@@ -420,7 +429,8 @@ class Graph:
             require(time.monotonic() < self.startup_deadline, 'private core sockets not ready')
         self.socket_proofs = [socket_peer(SOCKET, core.identity, True),
                               socket_peer(ROOT / 'pulse/native', core.identity)]
-        Child(self, 'observer', ['/usr/bin/pw-dump', '-m', '-N', '-r', SOCKET],
+        dump = str(Path(self.plan['pipewire_sysroot']) / 'usr/bin/pw-dump') if self.plan.get('pipewire_sysroot') else '/usr/bin/pw-dump'
+        Child(self, 'observer', [dump, '-m', '-N', '-r', SOCKET],
               extra_env={'PIPEWIRE_CONFIG_NAME': str(ROOT / 'config/observer-client.conf')})
         Child(self, 'owner', [self.plan['native_owner_exe'], '--serve', self.args.mode,
                              str(core.identity['pid']), str(core.identity['start_ticks']),
