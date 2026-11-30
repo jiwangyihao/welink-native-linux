@@ -379,6 +379,7 @@ def approval_for(plan, launcher_hash):
                     chromium.get("NoNewPrivs") == 1 and chromium.get("Seccomp") == 2 and
                     all(chromium.get(k) is True for k in ("nested_user", "nested_pid", "nested_net")),
                     "Genuine renderer proof is incomplete")
+            require(proof.get("gpuProcessFailures") == [], "GPU process failed during renderer proof")
         else:
             exact = root / "state/fixture-match.json"
             require(policy.digest(exact) == approval["evidence"]["probe/fixture-match"], "Exact audio proof changed")

@@ -6,7 +6,7 @@ set -euo pipefail
 usage() {
     printf '%s\n' 'Usage: build_apm.sh --deb PATH --output DIRECTORY [--base NAME] [--product hit|welink]' \
         'Default base: amber-pm-trixie (installed Debian 13 base, glibc 2.41).' \
-        'The converter installs libc6-i386 from the DEB dependencies into the app layer.' \
+        'The base must already enable i386; the converter resolves the DEB graphics/loader dependencies inside its layers.' \
         'No application or user profile is launched/modified by this build.'
 }
 fail() { printf 'build_apm: %s\n' "$*" >&2; exit 1; }
@@ -49,6 +49,8 @@ base_root=/var/lib/apm/apm/files/ace-env/var/lib/apm/$base/files/ace-env
 [[ -d $base_root && -f $base_root/var/lib/dpkg/status ]] || fail "Install the complete APM base with: apm install $base"
 glibc=$(dpkg-query --admindir="$base_root/var/lib/dpkg" -W -f='${Version}' libc6:amd64)
 dpkg --compare-versions "$glibc" ge "$minimum_glibc" || fail "The selected base glibc $glibc is older than required $minimum_glibc"
+dpkg --admindir="$base_root/var/lib/dpkg" --print-foreign-architectures | grep -Fxq i386 ||
+    fail 'The selected APM base must already enable i386; this builder does not add architectures'
 mkdir -p -- "$output"
 output=$(realpath -e -- "$output")
 package=$native_package.apm
@@ -64,20 +66,25 @@ umask 022
 trap 'rm -rf -- "$work"' EXIT
 mkdir "$work/input" "$work/converted" "$work/final"
 dpkg-deb --raw-extract "$deb" "$work/input"
-/usr/bin/python3 -I - "$work/input" "$here/apm_launch.sh" "$native_package" "$product" "$native_version" <<'PY'
+/usr/bin/python3 -I - "$work/input" "$here/apm_launch.sh" "$native_package" "$product" "$native_version" "$base_root" "$deb" "$base" <<'PY'
+from email.parser import Parser
+import hashlib
+import json
 from pathlib import Path
 import re
 import shutil
 import sys
 
 root, launcher = map(Path, sys.argv[1:3])
-native_package, product, version = sys.argv[3:]
+native_package, product, version = sys.argv[3:6]
+base_root = Path(sys.argv[6])
 package = native_package + '.apm'
 app = root / 'opt/apps' / native_package
 files = app / 'files'
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(launcher.parent))
 import seed
+import build_deb
 manifest = seed.load(files)
 prefix = 'hit-native-linux-ia32-' if product == 'hit' else 'welink-native-linux-ia32-'
 if (manifest.get('version') != 'r' + version.removesuffix('-1') or
@@ -88,9 +95,25 @@ for name in ('package_install.py', 'seed.py', 'chrome-sandbox', 'tools/install_d
              'tools/image-inputs.lock.json' if product == 'hit' else 'tools/image-inputs.welink.lock.json'):
     if not (files / name).is_file() or (files / name).is_symlink():
         raise SystemExit('Missing regular bootstrap component: ' + name)
-control = (root / 'DEBIAN/control').read_text()
+source_control = (root / 'DEBIAN/control').read_bytes()
+control = source_control.decode()
 if not re.search(r'\blibc6-i386\s*\(\s*>=\s*[0-9]+(?:\.[0-9]+)+\s*\)', control):
     raise SystemExit('The DEB must declare its libc6-i386 minimum so the converter installs the ia32 loader')
+base_status = (base_root / 'var/lib/dpkg/status').read_bytes()
+prepared_control = build_deb.constrain_graphics_dependencies(control, base_status.decode())
+(root / 'DEBIAN/control').write_text(prepared_control)
+(files / 'apm-graphics.json').write_text(json.dumps({
+    'format': 1,
+    'graphicsRuntimePolicy': seed.GRAPHICS_RUNTIME_POLICY,
+    'hostGraphicsLibraries': list(seed.HOST_GRAPHICS_LIBRARIES),
+    'sourcePackage': native_package, 'sourceVersion': version,
+    'sourceDebSha256': seed.digest(Path(sys.argv[7])),
+    'basePackage': sys.argv[8], 'baseDpkgStatusSha256': hashlib.sha256(base_status).hexdigest(),
+    'sourceControlSha256': hashlib.sha256(source_control).hexdigest(),
+    'preparedControlSha256': hashlib.sha256(prepared_control.encode()).hexdigest(),
+    'sourceDepends': Parser().parsestr(control)['Depends'],
+    'preparedDepends': Parser().parsestr(prepared_control)['Depends'],
+}, sort_keys=True, indent=2) + '\n')
 shutil.copyfile(launcher, files / 'bin/launch')
 (files / 'bin/launch').chmod(0o755)
 (files / 'bin/setup').write_text('#!/bin/bash\nset -euo pipefail\nexec /opt/apps/' + native_package + '/files/bin/launch --no-launch "$@"\n')
@@ -150,15 +173,21 @@ dpkg-deb --control "$converted" "$work/final/DEBIAN"
 dpkg-deb --fsys-tarfile "$converted" |
     /usr/bin/python3 -I "$here/apm_layer.py" --core "var/lib/apm/$package/files/core" |
     tar --extract --preserve-permissions --no-same-owner --file=- --directory="$work/final"
-/usr/bin/python3 -I - "$work/final" "$work/input" "$base_root" "$base" "$native_package" <<'PY'
+/usr/bin/python3 -I - "$work/final" "$work/input" "$base_root" "$base" "$native_package" "$here" <<'PY'
 import hashlib
+from email.parser import Parser
+import os
 from pathlib import Path, PurePosixPath
 import shutil
+import stat
 import sys
 
 root, original, base_root = map(Path, sys.argv[1:4])
 base = sys.argv[4]
 native_package = sys.argv[5]
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[6])
+import build_deb
 package = native_package + '.apm'
 layer = root / 'var/lib/apm' / package
 core = layer / 'files/core'
@@ -209,36 +238,107 @@ for source in (original / app_path).rglob('*'):
         target.chmod(0o755 if source.name == 'chrome-sandbox' else source.stat().st_mode & 0o777)
 # Resolve links against the actual layered root, not the build host's /lib.
 def resolve_layer(filename):
-    pending = list(PurePosixPath(filename).parts[1:])
-    resolved = []
+    path = PurePosixPath(filename)
+    if not path.is_absolute():
+        raise SystemExit('Expected an absolute path in APM layers')
+    pending = list(path.parts[1:])
+    directories = [(core, base_root)]
     links = 0
     while pending:
         part = pending.pop(0)
         if part in ('', '.'):
             continue
         if part == '..':
-            if resolved:
-                resolved.pop()
+            if len(directories) > 1:
+                directories.pop()
             continue
-        relative = Path(*resolved, part)
-        candidates = [directory / relative for directory in (core, base_root)]
-        found = next((candidate for candidate in candidates if candidate.exists() or candidate.is_symlink()), None)
+        found = None
+        merged = []
+        # Only real, visible parent directories remain eligible. In particular,
+        # an upper directory must not merge children from a hidden lower link.
+        for parent in directories[-1]:
+            if os.path.lexists(parent / ('.wh.' + part)):
+                break
+            candidate = parent / part
+            try:
+                info = candidate.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if found is None:
+                    found, mode = candidate, info.st_mode
+                if not stat.S_ISDIR(info.st_mode):
+                    break
+                merged.append(candidate)
+                if os.path.lexists(candidate / '.wh..wh..opq'):
+                    break
+            if os.path.lexists(parent / '.wh..wh..opq'):
+                break
         if found is None:
             return None
-        if found.is_symlink():
+        if stat.S_ISLNK(mode):
             links += 1
             if links > 40:
                 raise SystemExit('Cyclic loader link in APM layers')
             destination = found.readlink()
             if destination.is_absolute():
-                resolved = []
+                directories = [(core, base_root)]
             pending = list(destination.parts[1:] if destination.is_absolute() else destination.parts) + pending
+        elif stat.S_ISDIR(mode):
+            directories.append(tuple(merged))
+        elif pending:
+            return None
         else:
-            resolved.append(part)
-    return found
+            return found
+    return directories[-1][0]
+
+def require_layer_graphics():
+    status = resolve_layer('/var/lib/dpkg/status')
+    if status is None or not status.is_file():
+        raise SystemExit('The converted layers lack their installed package database')
+    installed = {}
+    for paragraph in status.read_text().split('\n\n'):
+        fields = Parser().parsestr(paragraph)
+        if fields.get('Status', '').endswith(' ok installed'):
+            installed[fields.get('Package', '') + ':' + fields.get('Architecture', '')] = fields
+    native = installed.get(native_package + ':amd64')
+    if native is None:
+        raise SystemExit('The native package is not installed inside the converted layers')
+    build_deb.require_graphics_dependencies(str(native))
+    expected = Parser().parsestr((original / 'DEBIAN/control').read_text()).get('Depends', '')
+    if ' '.join(native.get('Depends', '').split()) != ' '.join(expected.split()):
+        raise SystemExit('The converter did not preserve the constrained native package dependencies')
+    for package in build_deb.HOST_GRAPHICS_PACKAGES:
+        if package not in installed or not installed[package].get('Version'):
+            raise SystemExit('The converted layers lack an installed ia32 graphics dependency: ' + package)
+    if installed['libgbm1:i386']['Version'] != installed['libgl1-mesa-dri:i386']['Version']:
+        raise SystemExit('The converted GBM and DRI packages must come from the same Mesa version')
+
+    def require_elf32(filename):
+        path = resolve_layer(filename)
+        if path is not None and path.is_file():
+            with path.open('rb') as stream:
+                header = stream.read(20)
+            if header[:7] == b'\x7fELF\x01\x01\x01' and header[18:20] == b'\x03\x00':
+                return
+        raise SystemExit('The converted layers do not supply an ia32 graphics library: ' + filename)
+
+    for library in ('libgbm.so.1', 'libdrm.so.2'):
+        require_elf32('/usr/lib/i386-linux-gnu/' + library)
+    inventory = resolve_layer('/var/lib/dpkg/info/libgl1-mesa-dri:i386.list')
+    if inventory is None or not inventory.is_file():
+        raise SystemExit('The converted layers lack the installed ia32 DRI inventory')
+    drivers = [name for name in inventory.read_text().splitlines()
+               if name.startswith('/usr/lib/i386-linux-gnu/dri/') and name.endswith('_dri.so')]
+    if not drivers:
+        raise SystemExit('The converted layers lack installed ia32 DRI drivers')
+    for driver in drivers:
+        require_elf32(driver)
+
 loader = resolve_layer('/lib/ld-linux.so.2')
 if loader is None or not loader.is_file() or loader.read_bytes()[:5] != b'\x7fELF\x01':
     raise SystemExit('The converted layers do not supply the real ELF32 /lib/ld-linux.so.2 loader')
+require_layer_graphics()
 for private in ('home', 'root'):
     if (core / private).exists() and any((core / private).iterdir()):
         raise SystemExit('Refusing to package user/private content under ' + private)

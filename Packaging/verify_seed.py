@@ -49,6 +49,8 @@ class SeedTests(unittest.TestCase):
         self.put(self.image / "resources/app/native/build.json", json.dumps({
             "build": self.product["buildPrefix"] + f"-r{self.product['versionMajor']}.14",
             "platform": "linux", "arch": "ia32", "product": self.PRODUCT,
+            "graphicsRuntimePolicy": "host-gbm-drm-v1",
+            "hostGraphicsLibraries": ["libdrm.so.2", "libgbm.so.1"],
             "upstream": {"product": self.product["vendorProduct"], "version": self.product["vendorVersion"]}}).encode())
         self.put(self.image / "resources/app/native/launch-welink", b"#!/bin/sh\nexit 0\n", 0o755)
         self.put(self.image / "resources/app/native/lib/fixture.so", b"first-party fixture bytes")
@@ -175,6 +177,57 @@ class SeedTests(unittest.TestCase):
         self.assertIn("--no-launch", help_result.stdout)
 
 
+    def test_packaging_rejects_missing_or_mismatched_graphics_policy(self):
+        path = self.image / "resources/app/native/build.json"
+        original = json.loads(path.read_bytes())
+        for field, invalid in (("graphicsRuntimePolicy", None), ("graphicsRuntimePolicy", "bundled"),
+                               ("hostGraphicsLibraries", None), ("hostGraphicsLibraries", ["libgbm.so.1"]),
+                               ("hostGraphicsLibraries", ["libgbm.so.1", "libdrm.so.2"]),
+                               ("hostGraphicsLibraries", ["libc.so.6", "libdrm.so.2", "libgbm.so.1"])):
+            with self.subTest(field=field, invalid=invalid):
+                changed = dict(original)
+                if invalid is None:
+                    del changed[field]
+                else:
+                    changed[field] = invalid
+                path.write_text(json.dumps(changed))
+                with self.assertRaisesRegex(ValueError, "exact host GBM/DRM graphics policy"):
+                    self.package()
+                self.assertFalse(self.output.exists())
+
+    def test_recipe_cannot_relabel_an_old_graphics_policy(self):
+        manifest = self.package()
+        name = "resources/app/native/build.json"
+        path = self.output / "payload" / name
+        metadata = json.loads(path.read_bytes())
+        del metadata["graphicsRuntimePolicy"]
+        path.write_text(json.dumps(metadata))
+        manifest["files"][name].update(size=path.stat().st_size, sha256=seed.digest(path))
+        (self.output / "seed.json").write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "exact host GBM/DRM graphics policy"):
+            seed.load(self.output)
+
+    def test_bundled_graphics_files_and_links_cannot_be_packaged(self):
+        for index, name in enumerate(("libgbm.so.1", "resources/app/native/lib/libdrm.so.2.4.0",
+                                      "resources/app/native/lib/libgbm.so")):
+            with self.subTest(name=name):
+                path = self.image / name
+                if index == 2:
+                    path.symlink_to("fixture.so")
+                else:
+                    self.put(path, b"bundled graphics fixture")
+                with self.assertRaisesRegex(ValueError, "must not be bundled"):
+                    seed.create(self.image, self.inputs, self.output.with_name("package-" + str(index)), "a" * 40)
+                path.unlink()
+
+    def test_recipe_cannot_add_a_bundled_graphics_library(self):
+        manifest = self.package()
+        manifest["files"]["resources/app/native/lib/libgbm.so.1"] = {"link": "fixture.so"}
+        (self.output / "seed.json").write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "must not be bundled"):
+            seed.load(self.output)
+
+
     def test_selected_product_must_match_image(self):
         with self.assertRaisesRegex(ValueError, "Selected product"):
             seed.create(self.image, self.inputs, self.output, "a" * 40, "welink" if self.PRODUCT == "hit" else "hit")
@@ -202,6 +255,23 @@ class SeedTests(unittest.TestCase):
 
 class OrdinarySeedTests(SeedTests):
     PRODUCT = "welink"
+
+
+class GraphicsDependencyTests(unittest.TestCase):
+    def test_native_package_declares_all_mandatory_ia32_graphics_packages(self):
+        control = "Depends: " + build_deb.DEPENDENCIES + "\n"
+        build_deb.require_graphics_dependencies(control)
+        for dependency in ("libgbm1:i386", "libdrm2:i386", "libgl1-mesa-dri:i386"):
+            self.assertIn(dependency, build_deb.DEPENDENCIES.split(", "))
+            for replacement in (dependency.split(":")[0], dependency.replace(":i386", ":amd64"),
+                                dependency + " | some-other-package", "some-other-package"):
+                with self.subTest(dependency=dependency, replacement=replacement):
+                    with self.assertRaisesRegex(ValueError, "mandatory ia32 graphics dependencies"):
+                        build_deb.require_graphics_dependencies(control.replace(dependency, replacement))
+
+    def test_folded_versioned_dependencies_retain_the_same_requirement(self):
+        build_deb.require_graphics_dependencies("Depends: libgbm1:i386 (>= 20.3.5),\n"
+                                                " libdrm2:i386, libgl1-mesa-dri:i386\n")
 
 
 class PackageActivationTests(unittest.TestCase):
@@ -482,6 +552,11 @@ if package_install.installed_image(launcher, install, product)[0] != image:
 
     def test_failed_profile_gate_preserves_seed_inventory_for_retry(self):
         self.prepare(product="welink")
+        metadata_path = self.target / "resources/app/native/build.json"
+        metadata = json.loads(metadata_path.read_bytes())
+        metadata.update(graphicsRuntimePolicy=seed.GRAPHICS_RUNTIME_POLICY,
+                        hostGraphicsLibraries=list(seed.HOST_GRAPHICS_LIBRARIES))
+        self.put(metadata_path, json.dumps(metadata).encode())
         inputs = self.root / "recipe-inputs"
         inputs.mkdir()
         shutil.copyfile(seed.TOOLS / self.product["inputLock"], inputs / "image-inputs.lock.json")

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build a Spark-compatible DEB without redistributing the commercial client."""
 import argparse
+from email.parser import Parser
 import json
 import os
 from pathlib import Path
@@ -14,7 +15,9 @@ REPO = HERE.parent
 sys.path.insert(0, str(HERE))
 import seed
 
+HOST_GRAPHICS_PACKAGES = ("libgbm1:i386", "libdrm2:i386", "libgl1-mesa-dri:i386")
 DEPENDENCIES = ("bash, python3 (>= 3.11), libc6-i386 (>= 2.41), "
+                f"{', '.join(HOST_GRAPHICS_PACKAGES)}, "
                 "ca-certificates, zenity, x11-utils, xdg-utils, wmctrl, libglib2.0-bin, "
                 "pkexec, sudo, dbus-user-session, coreutils, desktop-file-utils, util-linux")
 LAUNCH = '''#!/bin/bash
@@ -31,6 +34,51 @@ exec /usr/bin/python3 -I "$root/package_install.py" "$@"
 '''
 ICON = '''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><rect x="8" y="8" width="112" height="112" rx="26" fill="#1673c9"/><path d="M32 40h64v42H62L43 98V82H32z" fill="none" stroke="white" stroke-width="7" stroke-linejoin="round"/><circle cx="48" cy="61" r="4" fill="white"/><circle cx="64" cy="61" r="4" fill="white"/><circle cx="80" cy="61" r="4" fill="white"/></svg>
 '''
+
+
+def require_graphics_dependencies(control):
+    dependencies = Parser().parsestr(control).get("Depends", "")
+    required = {group.split()[0] for group in dependencies.split(",") if group.strip() and "|" not in group}
+    missing = set(HOST_GRAPHICS_PACKAGES) - required
+    if missing:
+        raise ValueError("Missing mandatory ia32 graphics dependencies: " + ", ".join(sorted(missing)))
+
+
+def constrain_graphics_dependencies(control, base_status):
+    """Keep the converter's apt transaction from changing installed graphics."""
+    require_graphics_dependencies(control)
+    control_fields = Parser().parsestr(control)
+    native_architecture = control_fields.get("Architecture")
+    required_names = {name.split(":")[0] for name in HOST_GRAPHICS_PACKAGES}
+    constraints = {}
+    for paragraph in base_status.split("\n\n"):
+        fields = Parser().parsestr(paragraph)
+        if not fields.get("Status", "").endswith(" ok installed"):
+            continue
+        package = fields.get("Package", "")
+        source = fields.get("Source", package).split()[0]
+        if package not in required_names and source not in ("mesa", "libdrm", "libglvnd", "vulkan-loader"):
+            continue
+        architecture, version = fields.get("Architecture"), fields.get("Version")
+        if not architecture or not version:
+            raise ValueError("Incomplete installed graphics package metadata: " + package)
+        names = [package if architecture in ("all", native_architecture) else package + ":" + architecture]
+        if package in required_names:
+            names.append(package + ":i386")
+        for name in names:
+            if constraints.get(name, version) != version:
+                raise ValueError("Installed graphics architectures have different versions: " + package)
+            constraints[name] = version
+    if not constraints:
+        return control
+    # Exact Depends also prevents removals/downgrades and survives the upstream
+    # converter's index refresh. An unavailable matching i386 version is an
+    # unsatisfiable transaction, not permission to upgrade its amd64 counterpart.
+    pins = {name: name + " (= " + version + ")" for name, version in sorted(constraints.items())}
+    dependencies = [" ".join(group.split()) for group in control_fields["Depends"].split(",")]
+    dependencies = [pins.pop(group, group) for group in dependencies]
+    control_fields.replace_header("Depends", ", ".join([*dependencies, *pins.values()]))
+    return str(control_fields)
 
 
 def put(root, relative, content, mode=0o644):

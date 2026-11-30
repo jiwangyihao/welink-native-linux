@@ -17,6 +17,21 @@ Install Node/npm separately from a trusted distribution. Bootstrap never install
 
 Compilation on an x86_64 host does not require executing ia32 programs. Running the result requires an ia32 glibc loader with the GLIBC symbol versions printed by `assemble_app.py`; a Debian 13 desktop with `libc6:i386` is the intended native-dependency baseline. The image does not bundle a competing glibc or loader. Display, audio, GPU and desktop-service requirements still apply to application acceptance.
 
+Graphics dependencies are explicit host/container requirements: the image does
+not bundle `libgbm.so.1` or `libdrm.so.2`. Debian-family runtime environments need
+`libgbm1:i386`, `libdrm2:i386`, and `libgl1-mesa-dri:i386` with their matching
+package-managed backends. Enable the i386 package architecture explicitly if it
+is not already available; the launcher never enables architectures or upgrades
+graphics packages. APM must satisfy these dependencies inside its container,
+not by overlaying libraries from the outer host. Other runtime dependencies
+remain part of the verified image closure.
+
+APM conversion pins graphics packages already installed in the selected base.
+If its repositories cannot resolve matching multi-architecture packages without
+changing those versions, conversion refuses rather than upgrading the base.
+Prepare a consistent base/repository explicitly; the builder does not change
+repository priorities or relax the pinned versions.
+
 In-client updates additionally require system Python 3, OpenSSL (`/usr/bin/openssl`), `systemd-run` with a working user session, and polkit's `pkexec` with a graphical authorization agent when sandbox authorization is needed. On a Debian-family desktop these are normally supplied by `python3`, `openssl`, `systemd`, `polkitd` and `pkexec`. The application can be launched directly, but its updater supervisor uses the user service manager to survive old-app exit. Build acquisition never disables TLS or the Chromium sandbox, runs the Windows installer, or requests root installation of the application.
 
 Use a checkout path without whitespace for GNU make's existing source layout. All commands below start at the repository root.
@@ -439,8 +454,10 @@ Use fresh absolute output paths beneath the configured private artifact root:
 
 A reboot, expired session, changed source/build/image or changed device identity
 requires fresh proof. Old PID handles and approvals must not be replayed.
-Software-render flags are identical in renderer proof and account launch;
-disabling namespace, seccomp or GPU sandboxing is not a recovery procedure.
+Renderer proof and account launch use identical graphics settings and the
+declared ia32 host graphics stack. A GPU-process crash fails the proof even if
+a later fallback produces an image. Disabling namespace, seccomp or GPU
+sandboxing is not a recovery procedure.
 Real peer membership and direction-bound received audio/video remain separate
 acceptance requirements even when every local check passes.
 

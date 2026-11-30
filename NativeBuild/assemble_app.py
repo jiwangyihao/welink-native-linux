@@ -105,15 +105,68 @@ HOST_GLIBC = frozenset((
     "libnsl.so.1", "libBrokenLocale.so.1", "libthread_db.so.1",
     "libnss_files.so.2", "libnss_dns.so.2", "libnss_compat.so.2",
 ))
+# Mesa's GBM ABI is coupled to the host DRI drivers, not the build sysroot.
+# Keep this narrow contract separate from the host glibc installation.
+HOST_GRAPHICS = frozenset(("libgbm.so.1", "libdrm.so.2"))
+GRAPHICS_RUNTIME_POLICY = "host-gbm-drm-v1"
 # Electron loads these at runtime, rather than through its DT_NEEDED entries.
 DLOPEN_ROOTS = ("libpulse.so.0", "libgnome-keyring.so.0", "libsoftokn3.so",
                 "libfreebl3.so", "libfreeblpriv3.so", "libnssckbi.so", "libX11-xcb.so.1", "libudev.so.1")
 LEGAL_NAME = re.compile(r"^(?:licen[cs]e|copying|copyright|notice|authors)(?:[._-].*)?$", re.I)
 DSO_NAME = re.compile(r".*\.so(?:\.[0-9]+)*$")
 
+HOST_GRAPHICS_PREFLIGHT = r'''from pathlib import Path
+import os
+import re
+import subprocess
+import sys
+
+required = @HOST_GRAPHICS@
+
+def fail(message):
+    print("welink-native: Host ia32 graphics preflight failed: " + message +
+          " Install the matching host/container i386 libgbm1, libdrm2 and libgl1-mesa-dri stack; "
+          "bundled or mixed GBM/DRI libraries are not supported.", file=sys.stderr)
+    raise SystemExit(1)
+
+try:
+    image = Path(sys.argv[1]).resolve(strict=True)
+    runtime = image / "resources/app/native/lib/runtime"
+    for directory in (image, runtime):
+        for name in required:
+            if os.path.lexists(directory / name):
+                fail("The immutable image shadows " + name + ": " + str(directory / name) + ".")
+    # --list maps and resolves the actual ia32 executable's dependencies, but
+    # never calls its entry point or library constructors. Do not run Electron.
+    result = subprocess.run(["/lib/ld-linux.so.2", "--list", str(image / "electron")],
+                            env=dict(os.environ, LD_LIBRARY_PATH=str(image) + ":" + str(runtime), LC_ALL="C"),
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if result.returncode:
+        fail("The ia32 loader could not resolve the image: " + (result.stderr.strip() or result.stdout.strip()))
+    for name in required:
+        matches = re.findall(r"^\s*" + re.escape(name) + r"\s+=>\s+(.+?)\s+\(0x[0-9a-fA-F]+\)\s*$",
+                             result.stdout, re.M)
+        if len(matches) != 1 or not Path(matches[0]).is_absolute():
+            fail("The ia32 loader did not resolve " + name + " to one host library.")
+        library = Path(matches[0]).resolve(strict=True)
+        if library.is_relative_to(image):
+            fail("The immutable image shadows " + name + ": " + str(library) + ".")
+        with library.open("rb") as stream:
+            header = stream.read(20)
+        if len(header) != 20 or header[:6] != b"\x7fELF\x01\x01" or header[18:20] != b"\x03\x00":
+            fail("The resolved " + name + " is not a little-endian ia32 ELF library: " + str(library) + ".")
+except (OSError, ValueError) as error:
+    fail(str(error))
+'''.replace("@HOST_GRAPHICS@", repr(tuple(sorted(HOST_GRAPHICS))))
+
 LAUNCHER = r'''#!/usr/bin/env bash
 set -euo pipefail
 fail() { printf 'welink-native: %s\n' "$*" >&2; exit 1; }
+# Discard caller-controlled loader and GBM/DRI selection before any subprocess.
+for variable in "${!LD_@}"; do unset "$variable"; done
+unset GLIBC_TUNABLES GBM_BACKEND GBM_BACKENDS_PATH GBM_DRIVERS_PATH LIBGL_DRIVERS_PATH DRI_DRIVER MESA_LOADER_DRIVER_OVERRIDE
+unset __EGL_VENDOR_LIBRARY_FILENAMES __EGL_VENDOR_LIBRARY_DIRS
+unset NODE_PATH NODE_OPTIONS ELECTRON_RUN_AS_NODE PYTHONPATH PYTHONHOME OPENSSL_CONF OPENSSL_MODULES
 SELF=$(readlink -f -- "${BASH_SOURCE[0]}")
 NATIVE=$(cd -- "$(dirname -- "$SELF")" && pwd -P)
 APP=$(cd -- "$NATIVE/.." && pwd -P)
@@ -121,6 +174,9 @@ IMAGE=$(cd -- "$APP/../.." && pwd -P)
 RUNTIME=$IMAGE
 [[ -f "$NATIVE/lib/sqlite_plugin.dll.so" ]] || fail 'Image is not finalized: compile and install its integrity checker first.'
 [[ -x "$RUNTIME/electron" ]] || fail 'The genuine ia32 Electron executable is missing.'
+/usr/bin/python3 -I -B - "$IMAGE" <<'HOST_GRAPHICS_PREFLIGHT'
+@HOST_GRAPHICS_PREFLIGHT@
+HOST_GRAPHICS_PREFLIGHT
 umask 077
 if [[ -n ${WELINK_NATIVE_PROFILE_DIR:-} ]]; then
   PROFILE=$WELINK_NATIVE_PROFILE_DIR
@@ -138,7 +194,6 @@ case "$PROFILE/" in */.wine/*|*/drive_c/*|*/dosdevices/*) fail 'Wine state is no
 # writes. The Python helper opens O_NOFOLLOW and execs back with a real inherited
 # FD; the resumed launcher verifies inode ownership and obtains flock again.
 # The descriptor remains open across exec, until Electron actually exits.
-unset LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH NODE_PATH NODE_OPTIONS ELECTRON_RUN_AS_NODE PYTHONPATH PYTHONHOME OPENSSL_CONF OPENSSL_MODULES
 if [[ -n ${WELINK_NATIVE_PROFILE_GATE_FD:-} ]]; then
   /usr/bin/python3 -I -B "$NATIVE/update_supervisor.py" --check-profile-gate "$PROFILE" "$WELINK_NATIVE_PROFILE_GATE_FD" ||
     fail 'Invalid or unavailable inherited native profile gate.'
@@ -157,7 +212,6 @@ MODE=$(stat -c '%a' -- "$PROFILE")
 # A separate native profile is the only writable application state. No registry,
 # Wine account, key store or browser state is migrated or used as a fallback.
 export WELINK_NATIVE_PROFILE_DIR=$PROFILE
-unset LD_PRELOAD LD_AUDIT NODE_PATH NODE_OPTIONS ELECTRON_RUN_AS_NODE
 unset PREBUILDS_ONLY FFI_NAPI_PREBUILD REF_NAPI_PREBUILD
 export LD_LIBRARY_PATH="$RUNTIME:$NATIVE/lib/runtime"
 SANDBOX_ARGS=()
@@ -196,7 +250,7 @@ trap - EXIT
 # platform autostart/relaunch may supply the explicit app argument.
 if [[ ${1:-} = "$APP" ]]; then shift; fi
 exec "$RUNTIME/electron" "$APP" "${SANDBOX_ARGS[@]}" "$@"
-'''
+'''.replace("@HOST_GRAPHICS_PREFLIGHT@", HOST_GRAPHICS_PREFLIGHT)
 
 
 class AssemblyError(Exception):
@@ -337,6 +391,12 @@ def native_elf(path, exports):
     return info
 
 
+def require_bundled_elf(path, info):
+    for label, reserved in (("glibc", HOST_GLIBC), ("host graphics", HOST_GRAPHICS)):
+        require(path.name not in reserved and info["soname"] not in reserved,
+                f"Refusing to bundle {label} library or alias: {path}")
+
+
 class Provider:
     def __init__(self, label, root, directories):
         self.label, self.root = label, root
@@ -389,22 +449,29 @@ def install_closure(image, app, roots, providers, dlopen):
     queue = deque(roots)
     selections = {}
     owners = {}
-    host = set()
+    host_glibc = set()
+    host_graphics = set()
     glibc = set()
     bundled = {p.name: p for p in image.iterdir() if DSO_NAME.fullmatch(p.name)}
     missing = {}
-    for name in dlopen:
+    for path in bundled.values():
+        require_bundled_elf(path, {"soname": None})
+    for name in (*dlopen, *sorted(HOST_GRAPHICS)):
         queue.append((name, "explicit runtime-loaded dependency"))
     while queue:
         item, owner = queue.popleft()
         if isinstance(item, Path):
             path = item
             info = elf_info(path)
+            require_bundled_elf(path, info)
         else:
             name = item
             owners.setdefault(name, set()).add(owner)
             if name in HOST_GLIBC:
-                host.add(name)
+                host_glibc.add(name)
+                continue
+            if name in HOST_GRAPHICS:
+                host_graphics.add(name)
                 continue
             if name in selections:
                 continue
@@ -412,6 +479,7 @@ def install_closure(image, app, roots, providers, dlopen):
                 path = bundled[name]
                 selections[name] = {"provider": "electron", "source": path.relative_to(image).as_posix(), "sha256": digest(path)}
                 info = elf_info(path)
+                require_bundled_elf(path, info)
             else:
                 found = next(((provider, provider.find(name)) for provider in providers if name in provider.index), None)
                 if found is None:
@@ -419,7 +487,7 @@ def install_closure(image, app, roots, providers, dlopen):
                     continue
                 provider, source = found
                 info = elf_info(source)
-                require(info["soname"] not in HOST_GLIBC, f"Refusing to bundle glibc via alias {name}: {source}")
+                require_bundled_elf(source, info)
                 provider.verify(source)
                 copy_file(source, destination / name)
                 path = destination / name
@@ -432,7 +500,7 @@ def install_closure(image, app, roots, providers, dlopen):
         f"  {name}: needed by {', '.join(sorted(owners))}" for name, owners in sorted(missing.items())))
     for name, item in selections.items():
         item["neededBy"] = sorted(owners[name])
-    return selections, sorted(host), sorted(glibc)
+    return selections, sorted(host_glibc), sorted(host_graphics), sorted(glibc)
 
 
 def install_licenses(args, app, providers, selections):
@@ -1464,15 +1532,25 @@ def install_overrides(args, app):
     verify_ffi_hook(app)
 
 
-def inventory(image):
+def inventory(image, *, verified_partial_checker=None):
     result = {}
     for path in tree_files(image):
+        require_bundled_elf(path, {"soname": None})
         relative = path.relative_to(image).as_posix()
         if path.is_symlink():
             target = path.readlink()
             require(not target.is_absolute() and path.resolve().is_relative_to(image), f"Non-portable output symlink: {relative}")
             result[relative] = {"link": str(target)}
         else:
+            with path.open("rb") as stream:
+                is_elf = stream.read(4) == b"\x7fELF"
+            if is_elf and path != verified_partial_checker:
+                # Inspect every ELF, including vendor files outside closure roots:
+                # renaming a host library must not evade the immutable image policy.
+                dynamic = subprocess.check_output(["readelf", "--wide", "--dynamic", str(path)],
+                                                  text=True, env=dict(os.environ, LC_ALL="C"))
+                for soname in re.findall(r"\(SONAME\).*\[([^\]]+)\]", dynamic):
+                    require_bundled_elf(path, {"soname": soname})
             result[relative] = {"sha256": digest(path), "mode": stat.S_IMODE(path.stat().st_mode)}
     return result
 
@@ -1607,7 +1685,7 @@ def prepare(args):
         roots.append((target, "isolated native database worker"))
     roots.extend((path, "genuine N-API addon") for path in addons)
     providers = providers_for(args)
-    selections, host, glibc = install_closure(args.output, app, roots, providers, (*DLOPEN_ROOTS, *args.dlopen))
+    selections, host_glibc, host_graphics, glibc = install_closure(args.output, app, roots, providers, (*DLOPEN_ROOTS, *args.dlopen))
     install_licenses(args, app, providers, selections)
     write_new(app / "native/launch-welink",
               LAUNCHER.replace("@NATIVE_PACKAGE@", product["packageName"]).encode(), executable=True)
@@ -1617,7 +1695,8 @@ def prepare(args):
                 "upstream": {"product": product["vendorProduct"], "version": product["vendorVersion"]},
                 "electron": "22.3.26", "node": "16.17.1",
                 "ffi": "4.0.3", "ref": "3.0.3", "checkerExclusions": [CHECKER],
-                "hostGlibcLibraries": host, "requiredGlibcVersions": glibc,
+                "hostGlibcLibraries": host_glibc, "requiredGlibcVersions": glibc,
+                "graphicsRuntimePolicy": GRAPHICS_RUNTIME_POLICY, "hostGraphicsLibraries": host_graphics,
                 "runtimeLibraries": selections, "excludedWindowsBinaries": excluded,
                 "dependencyLockSha256": digest(args.deps_prefix / "packages.lock.json")}
     metadata["nativeLibraries"] = native_libraries
@@ -1648,6 +1727,7 @@ def prepare(args):
     print(f"Build the real sqlite_plugin.dll.so with INTEGRITY_INCLUDE={args.manifest_dir}")
     print(f"Integrity build identity: {identity}")
     print("Required host ia32 glibc symbols: " + ", ".join(glibc))
+    print("Required host ia32 graphics libraries: " + ", ".join(host_graphics))
 
 
 def sync_directory(path):
@@ -1707,6 +1787,7 @@ def finalize_locked(args):
     info = native_elf(args.checker, ("tup_sqlite_init", "tup_sqlite_shutdown",
                                     "pedestal_integrity_execute", "pedestal_integrity_dispatch",
                                     "pedestal_integrity_read_asset", "pedestal_integrity_release_asset"))
+    require_bundled_elf(args.checker, info)
     # The compiler must have embedded THIS baseline, not an older vendor checker
     # or a differently prepared native build. This reads bytes, never dlopens it.
     data = args.checker.read_bytes()
@@ -1734,7 +1815,10 @@ def finalize_locked(args):
                 "A finalized image cannot be replaced with a different checker")
     # Recovery recognizes only the content-addressed staging path and a fully
     # published matching checker. Every other immutable byte must remain frozen.
-    current = inventory(args.output)
+    # phase_file has verified this exact prefix against the inspected checker.
+    # A truncated ELF cannot be parsed yet; retain every other inventory check.
+    partial_checker = staging if staged and staged.st_size < len(data) else None
+    current = inventory(args.output, verified_partial_checker=partial_checker)
     if staged:
         current.pop(staging.relative_to(args.output).as_posix())
     if published:
@@ -1742,9 +1826,16 @@ def finalize_locked(args):
     require(current == state["files"], "Immutable image changed after prepare; finalization refused (no baseline refresh)")
     available = {p.name for p in (app / "native/lib/runtime").iterdir()}
     available.update(p.name for p in args.output.iterdir())
-    missing = set(info["needed"]) - available - HOST_GLIBC
+    metadata = load_json(app / "native/build.json")
+    require(metadata.get("graphicsRuntimePolicy") == GRAPHICS_RUNTIME_POLICY and
+            metadata.get("hostGraphicsLibraries") == sorted(HOST_GRAPHICS),
+            "Prepared image does not declare the required host graphics policy; prepare a new image")
+    require(not HOST_GRAPHICS.intersection(metadata["hostGlibcLibraries"]) and
+            not HOST_GRAPHICS.intersection(metadata["runtimeLibraries"]),
+            "Prepared image confuses host graphics with glibc or bundled runtime libraries")
+    missing = set(info["needed"]) - available - HOST_GLIBC - HOST_GRAPHICS
     require(not missing, "Checker introduces unassembled runtime dependencies: " + ", ".join(sorted(missing)))
-    old_glibc = set(load_json(app / "native/build.json")["requiredGlibcVersions"])
+    old_glibc = set(metadata["requiredGlibcVersions"])
     require(set(info["glibc"]) <= old_glibc, "Checker introduces new host glibc requirements; prepare a new image with the matching real inputs")
     if not published:
         stage_phase_file(staging, data, 0o755, state["sourceDateEpoch"], staged)

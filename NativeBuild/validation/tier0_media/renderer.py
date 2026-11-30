@@ -78,6 +78,7 @@ def inside(m, fd, deadline):
         m.require(result["renderer_workload_exit"] == 0 and evidence.get("success") is True, "Genuine renderer proof did not succeed")
         m.require(evidence.get("executable") == str(m.IMAGE/"electron") and evidence.get("accountProfileUsed") is False and evidence.get("mediaRequested") is False, "Wrong renderer proof scope")
         m.require(evidence.get("renderFlags") == list(m.RENDER_FLAGS), "Actual renderer graphics flags differ from the contained app")
+        m.require(evidence.get("gpuProcessFailures") == [], "GPU process failed during renderer proof")
         m.require(proof.get("NoNewPrivs") == 1 and proof.get("Seccomp") == 2 and all(proof.get(k) is True for k in ("nested_user","nested_pid","nested_net")), "Renderer sandbox evidence incomplete")
         m.require(evidence.get("identity") == m.IDENTITY, "Renderer fixture identity mismatch")
         m.require((m.NS / "state/chromium-renderer-surface.png").stat().st_size > 0, "Rendered PNG missing")

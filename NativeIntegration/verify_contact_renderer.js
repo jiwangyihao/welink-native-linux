@@ -34,8 +34,11 @@ function checkImage(appRoot) {
   assert.ok(!contact.exports.includes('GabReadZipFile'), 'The vendor-disabled ZIP entry point is not a native API');
   const digest = require('crypto').createHash('sha256').update(fs.readFileSync(path.join(nativeRoot, 'lib', name))).digest('hex');
   assert.equal(contact.sha256, digest);
+  assert.equal(metadata.graphicsRuntimePolicy, 'host-gbm-drm-v1');
+  assert.deepEqual(metadata.hostGraphicsLibraries, ['libdrm.so.2', 'libgbm.so.1']);
+  const hostLibraries = new Set([...metadata.hostGlibcLibraries, ...metadata.hostGraphicsLibraries]);
   for (const dependency of contact.needed) {
-    if (metadata.hostGlibcLibraries.includes(dependency)) continue;
+    if (hostLibraries.has(dependency)) continue;
     assert.ok(metadata.runtimeLibraries[dependency].neededBy.includes('resources/app/native/lib/' + name), dependency);
   }
   for (const notice of ['licenses/json-c/COPYING', 'licenses/sqlite3mc/LICENSE', 'licenses/sqlite3mc/NOTICES',

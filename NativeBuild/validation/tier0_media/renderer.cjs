@@ -14,6 +14,16 @@ function writeEvidence(value) {
   fs.writeFileSync(evidencePath, JSON.stringify({...value, identity:binding.identity}, null, 2) + "\n", {flag:"wx", mode:0o600});
   written = true;
 }
+const gpuProcessFailures = [];
+app.on("child-process-gone", (_event, details) => {
+  if (details.type === "GPU" && details.reason !== "clean-exit") {
+    gpuProcessFailures.push({reason:details.reason,exitCode:details.exitCode});
+    writeEvidence({success:false,error:"GPU process failed",gpuProcessFailures,
+      accountProfileUsed:false,mediaRequested:false,meetingJoined:false});
+    clearTimeout(timer);
+    app.exit(1);
+  }
+});
 function status(pid) {
   const result = {};
   for (const line of fs.readFileSync(`/proc/${pid}/status`, "utf8").split("\n")) {
@@ -55,13 +65,14 @@ app.whenReady().then(async () => {
   const preferences = window.webContents.getLastWebPreferences();
   const image = await window.webContents.capturePage();
   if (!image.isEmpty()) fs.writeFileSync(imagePath, image.toPNG(), {flag:"wx",mode:0o600});
-  const success = chromium.NoNewPrivs === 1 && chromium.Seccomp === 2 && chromium.nested_user && chromium.nested_pid && chromium.nested_net &&
+  const success = gpuProcessFailures.length === 0 && chromium.NoNewPrivs === 1 && chromium.Seccomp === 2 && chromium.nested_user && chromium.nested_pid && chromium.nested_net &&
     mainStatus.NoNewPrivs === "1" && preferences.sandbox === true && preferences.nodeIntegration === false && preferences.contextIsolation === true &&
     surface.ready === "complete" && surface.text === "TIER0 OWNED RENDERER PROOF" && surface.rect.width > 0 && surface.rect.height > 0 &&
     surface.processType === "undefined" && surface.requireType === "undefined" && !image.isEmpty();
   const renderFlags = ["use-gl", "use-angle", "disable-dev-shm-usage", "disable-gpu-memory-buffer-video-frames"].filter(name => app.commandLine.hasSwitch(name)).map(name => "--" + name + (app.commandLine.getSwitchValue(name) ? "=" + app.commandLine.getSwitchValue(name) : ""));
   writeEvidence({success,executable:process.execPath,mainPid:process.pid,rendererPid,mainStatus,rendererStatus,mainNamespaces,rendererNamespaces,chromium,
     versions:{electron:process.versions.electron,chrome:process.versions.chrome},surface,image: image.isEmpty()?null:imagePath,
+    gpuProcessFailures,
     accountProfileUsed:false,mediaRequested:false,meetingJoined:false,entryOverlayUsed:true,loadedMain:require.main.filename,renderFlags,gpuFeatureStatus:app.getGPUFeatureStatus()});
   clearTimeout(timer);
   window.destroy();

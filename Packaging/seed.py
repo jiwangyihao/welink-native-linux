@@ -23,6 +23,20 @@ ELECTRON = frozenset(("electron", "chrome_crashpad_handler", "chrome_100_percent
     "v8_context_snapshot.bin", "libEGL.so", "libGLESv2.so", "libffmpeg.so",
     "libvk_swiftshader.so", "libvulkan.so.1", "vk_swiftshader_icd.json", "version",
     "LICENSE", "LICENSES.chromium.html"))
+GRAPHICS_RUNTIME_POLICY = "host-gbm-drm-v1"
+HOST_GRAPHICS_LIBRARIES = ("libdrm.so.2", "libgbm.so.1")
+
+
+def require_graphics_policy(metadata):
+    if (metadata.get("graphicsRuntimePolicy") != GRAPHICS_RUNTIME_POLICY or
+            metadata.get("hostGraphicsLibraries") != list(HOST_GRAPHICS_LIBRARIES)):
+        raise ValueError("Native image must declare the exact host GBM/DRM graphics policy")
+
+
+def _reject_bundled_graphics(name):
+    basename = PurePosixPath(name).name
+    if any(basename == stem or basename.startswith(stem + ".") for stem in ("libgbm.so", "libdrm.so")):
+        raise ValueError("Host graphics libraries must not be bundled in the image: " + name)
 
 
 def digest(path):
@@ -79,6 +93,7 @@ def create(image, inputs, output, source_commit, product=None):
     if not re.fullmatch(r"[0-9a-f]{40}", source_commit):
         raise ValueError("Require the committed public source identity")
     parsed = image_identity(image, product)
+    require_graphics_policy(json.loads((image / "resources/app/native/build.json").read_bytes()))
     product = parsed["product"]
     build = product["buildPrefix"] + "-" + parsed["version"]
     if for_vendor(json.loads((inputs / "vendor-app/package.json").read_bytes())) != product:
@@ -92,6 +107,7 @@ def create(image, inputs, output, source_commit, product=None):
     for source in sorted(image.rglob("*")):
         name = source.relative_to(image).as_posix()
         relative(name)
+        _reject_bundled_graphics(name)
         if source.is_symlink():
             records[name] = {"link": link_target(name, source.readlink().as_posix())}
             continue
@@ -166,6 +182,7 @@ def load(root):
         raise ValueError("Invalid package inventory")
     for name, item in files.items():
         relative(name)
+        _reject_bundled_graphics(name)
         if not isinstance(item, dict):
             raise ValueError("Invalid image descriptor")
         if "link" in item:
@@ -197,7 +214,9 @@ def load(root):
             path.stat().st_size != record.get("size") or digest(path) != record.get("sha256")):
         raise ValueError("Package build metadata does not match its recipe")
     product = parsed["product"]
-    metadata = parse_metadata(json.loads(path.read_bytes()),
+    identity = json.loads(path.read_bytes())
+    require_graphics_policy(identity)
+    metadata = parse_metadata(identity,
         {"productName": product["vendorProduct"], "version": product["vendorVersion"]})
     if metadata != parsed:
         raise ValueError("Package build metadata does not match its product/version")
