@@ -226,6 +226,64 @@ def desktop_text(image, launcher, apm_package=None, product=None):
     ))
 
 
+def _generated_launchers(image, profile, product, apm_package):
+    for direct in ((True,) if apm_package else (False, True)):
+        text = launcher_text(image, profile, direct, apm_package, product)
+        yield text.encode()
+        if product["id"] == "hit" and not apm_package:
+            # Before the two-product catalog, the native HIT generator emitted
+            # BOTH a versioned marker and a broader running-release pattern.
+            yield text.replace("# HIT native desktop integration;", "# HIT native desktop integration r45.8;", 1).replace(
+                '"$release_root"/hit-welink-native-r45.*/image/electron)',
+                '"$release_root"/hit-welink-native-r*/image/electron)', 1).encode()
+
+
+def validate_recovery(launcher, profile, previous, target, product, apm_package, catalog):
+    """Authenticate the old pointer without importing or reading a vanished image."""
+    home = launcher.parents[2]
+    state = product["stateName"] + ("-apm" if apm_package else "")
+    root = home / ".local/opt" / state if apm_package else home / ".local/opt"
+    prefix = product["stateName"] + "-"
+    old = catalog.parse_version(previous.parent.name.removeprefix(prefix))
+    if (not old or old["product"] != product or target["product"] != product or
+            previous != root / (prefix + old["version"]) / "image" or previous.resolve() != previous or
+            launcher != home / ".local/bin" / state or launcher.resolve() != launcher):
+        raise ValueError("Cannot repair a noncanonical or different product release")
+    if old["revision"] > target["revision"]:
+        raise ValueError("拒绝降级：请安装不低于 " + old["version"] + " 的同产品软件包。")
+    # On same-version repair the package has already published and verified the
+    # replacement by the time the desktop plan runs under the profile gate.
+    if old != target and os.path.lexists(previous.parent):
+        raise ValueError("The previous release is no longer missing")
+    info = launcher.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or
+            not info.st_mode & stat.S_IXUSR or info.st_mode & 0o022):
+        raise ValueError("Unsafe launcher ownership or mode for repair")
+    if launcher.read_bytes() not in _generated_launchers(previous, profile, product, apm_package):
+        raise ValueError("Only this product's generated launcher and profile can be repaired")
+    entries = (apm_package + ".desktop",) if apm_package else product["desktopIds"]
+    for name in entries:
+        entry = home / ".local/share/applications" / name
+        if entry.parent.resolve() != entry.parent:
+            raise ValueError("Desktop directory is not canonical")
+        if not os.path.lexists(entry):
+            continue
+        info = entry.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            raise ValueError("Unsafe desktop entry for repair")
+        expected = desktop_text(previous, launcher, apm_package, product)
+        data = entry.read_bytes()
+        if data != expected.encode():
+            # Pre-ICO packages used a descriptive name and the shared PNG.
+            hit = product["id"] == "hit"
+            legacy = expected.replace("Name=" + product["vendorProduct"] + "\n",
+                "Name=WeLink (" + ("HIT Native" if hit else "Native") + (" / APM)\n" if apm_package else ")\n"), 1)
+            legacy = legacy.replace("Name[zh_CN]=" + product["vendorProduct"] + "\n",
+                "Name[zh_CN]=" + ("哈工大 " if hit else "") + "WeLink（" + ("原生 APM 版）\n" if apm_package else "原生版）\n"), 1)
+            if data != legacy.replace("/icon/app.ico\n", "/icon/app.png\n", 1).encode():
+                raise ValueError("Refusing to replace a customized desktop entry during repair")
+
+
 def replace_file(filename, content, mode):
     filename.parent.mkdir(parents=True, exist_ok=True)
     if filename.is_symlink():
@@ -247,7 +305,7 @@ def replace_file(filename, content, mode):
 
 def install(image, home, profile=None, direct_launch=False, preserve_defaults=False, desktop_id=None,
             previous_image=None, autostart_file=None, plan_only=False, apm_package=None, product=None,
-            system_entry=False):
+            system_entry=False, recover_missing=False):
     image = image.absolute()
     home = home.absolute()
     catalog = product_catalog(image)
@@ -255,8 +313,6 @@ def install(image, home, profile=None, direct_launch=False, preserve_defaults=Fa
     product = identity["product"]
     if apm_package is not None and apm_package != product["packageName"] + ".apm":
         raise ValueError("APM package does not match the installed product")
-    if previous_image is not None and image_identity(previous_image.absolute(), catalog=catalog)["product"] != product:
-        raise ValueError("Cannot activate an image from a different product")
     if apm_package:
         direct_launch = True
         preserve_defaults = True
@@ -295,6 +351,14 @@ def install(image, home, profile=None, direct_launch=False, preserve_defaults=Fa
     if not direct_launch and not shutil.which("systemd-run"):
         raise ValueError("systemd-run is required (or explicitly choose --direct-launch)")
     launcher = home / ".local/bin" / profile_name
+    if recover_missing:
+        root = home / ".local/opt" / profile_name if apm_package else home / ".local/opt"
+        if (not preserve_defaults or previous_image is None or image.resolve() != image or
+                image != root / (product["stateName"] + "-" + identity["version"]) / "image"):
+            raise ValueError("Repair requires a canonical package image and preserved defaults")
+        validate_recovery(launcher, profile, previous_image, identity, product, apm_package, catalog)
+    elif previous_image is not None and image_identity(previous_image.absolute(), catalog=catalog)["product"] != product:
+        raise ValueError("Cannot activate an image from a different product")
     applications = home / ".local/share/applications"
     supported_ids = (apm_package + ".desktop",) if apm_package else product["desktopIds"]
     if desktop_id is not None and desktop_id not in supported_ids:
@@ -413,12 +477,13 @@ def main():
     parser.add_argument("--system-entry", action="store_true", help="Retain the native package's existing system menu entry")
     parser.add_argument("--apm-package", help="Use isolated Amber PM launch/profile/desktop context; preserve all MIME defaults")
     parser.add_argument("--previous-image", type=Path, help="Previous image, for owned autostart migration")
+    parser.add_argument("--recover-missing", action="store_true", help="Recheck a generated package launcher for a missing release")
     parser.add_argument("--autostart-file", type=Path, help="Exact existing profile-owned autostart entry to migrate without enabling it")
     parser.add_argument("--plan", action="store_true", help="Output exact activation writes as JSON without modifying integration")
     args = parser.parse_args()
     result = install(args.image, args.home, args.profile, args.direct_launch, args.preserve_defaults,
                      args.desktop_id, args.previous_image, args.autostart_file, args.plan, args.apm_package, args.product,
-                     system_entry=args.system_entry)
+                     system_entry=args.system_entry, recover_missing=args.recover_missing)
     if args.plan:
         print(json.dumps(result, separators=(",", ":")))
         return

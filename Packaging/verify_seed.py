@@ -19,6 +19,7 @@ import subprocess
 
 import seed
 import build_deb
+import package_install
 
 
 class SeedTests(unittest.TestCase):
@@ -329,7 +330,7 @@ console.log(JSON.stringify({ filename: settings.filename, enabled: settings.get(
             capture_output=True, check=True, timeout=15)
         return json.loads(result.stdout)
 
-    def prepare(self, disabled=None, apm=False, absent=False, default_config=False, product="hit"):
+    def prepare(self, disabled=None, apm=False, absent=False, default_config=False, product="hit", revisions=(1, 2)):
         self.product = seed.PRODUCTS[product]
         self.apm = self.product["packageName"] + ".apm" if apm else ""
         name = self.product["stateName"] + ("-apm" if apm else "")
@@ -346,9 +347,9 @@ console.log(JSON.stringify({ filename: settings.filename, enabled: settings.get(
         self.put(self.profile / "sentinel", b"existing profile state\n")
         self.launcher = self.home / ".local/bin" / name
         self.desktop = self.home / ".local/share/applications" / ((self.apm or self.product["packageName"]) + ".desktop")
-        self.base = self.install / f"{self.product['stateName']}-r{major}.1/image"
-        self.target = self.install / f"{self.product['stateName']}-r{major}.2/image"
-        for image, version in ((self.base, f"r{major}.1"), (self.target, f"r{major}.2")):
+        versions = [f"r{major}.{revision}" for revision in revisions]
+        self.base, self.target = [self.install / (self.product["stateName"] + "-" + version) / "image" for version in versions]
+        for image, version in zip((self.base, self.target), versions):
             native = image / "resources/app/native"
             native.mkdir(parents=True)
             shutil.copyfile(self.integration / "update_supervisor.py", native / "update_supervisor.py")
@@ -413,8 +414,9 @@ from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import package_install
 home, profile, launcher, image, install = map(Path, sys.argv[2:7])
-product = package_install.seed.image_identity(image)["product"]
-previous = package_install.installed_image(launcher, install, product)
+target = package_install.seed.image_identity(image)
+product = target["product"]
+previous = package_install.installed_image(launcher, install, product, target=target, profile=profile, apm=sys.argv[7] or None)
 package_install.activate(home, profile, launcher, image, sys.argv[7], previous, product)
 if package_install.installed_image(launcher, install, product)[0] != image:
     raise RuntimeError("Package activation did not select the requested image")
@@ -435,7 +437,11 @@ if package_install.installed_image(launcher, install, product)[0] != image:
         self.assertEqual(len(backups), 1)
         journal = json.loads(backups[0].read_text())
         self.assertEqual(set(journal), {str(path) for path in self.before})
-        for path, (data, mode) in self.before.items():
+        for path, snapshot in self.before.items():
+            if snapshot is None:
+                self.assertIsNone(journal[str(path)])
+                continue
+            data, mode = snapshot
             self.assertEqual(base64.b64decode(journal[str(path)]["data"]), data)
             self.assertEqual(journal[str(path)]["mode"], mode)
         self.assertEqual((backups[0].parent / "profile/sentinel").read_bytes(), (self.profile / "sentinel").read_bytes())
@@ -548,8 +554,7 @@ if package_install.installed_image(launcher, install, product)[0] != image:
         self.assertIn("APM package does not match", result.stderr)
 
 
-    def test_failed_profile_gate_preserves_seed_inventory_for_retry(self):
-        self.prepare(product="welink")
+    def recipe(self):
         metadata_path = self.target / "resources/app/native/build.json"
         metadata = json.loads(metadata_path.read_bytes())
         metadata.update(graphicsRuntimePolicy=seed.GRAPHICS_RUNTIME_POLICY,
@@ -567,6 +572,11 @@ if package_install.installed_image(launcher, install, product)[0] != image:
                 path.chmod(0o755 if path.stat().st_mode & 0o111 else 0o644)
         with contextlib.redirect_stdout(io.StringIO()):
             manifest = seed.create(self.target, inputs, self.root / "retry-recipe", "a" * 40)
+        return manifest
+
+    def test_failed_profile_gate_preserves_seed_inventory_for_retry(self):
+        self.prepare(product="welink")
+        manifest = self.recipe()
         directory = self.profile.parent / ".welink-native-profile-gates"
         directory.mkdir(mode=0o700, exist_ok=True)
         filename = directory / (hashlib.sha256(os.fsencode(self.profile)).hexdigest() + ".lock")
@@ -583,6 +593,115 @@ if package_install.installed_image(launcher, install, product)[0] != image:
         seed.verify(self.target, manifest, namespace_sandbox=True)
         self.assert_migrated(True)
 
+
+    def missing_hit(self):
+        self.prepare(disabled="hidden", revisions=(23, 24))
+        # The pre-catalog r45.23 systemd launcher (c6fe828) differs on two lines.
+        lines = self.launcher.read_bytes().splitlines(keepends=True)
+        lines[2] = b"# HIT native desktop integration r45.8; generated by install_desktop.py.\n"
+        lines[14] = b'        "$release_root"/hit-welink-native-r*/image/electron) image=${running%/electron} ;;\n'
+        self.put(self.launcher, b"".join(lines), 0o755)
+        self.before[self.launcher] = self.snapshot(self.launcher)
+        self.desktop.unlink()  # No user override on the affected system.
+        self.before[self.desktop] = None
+        shutil.rmtree(self.base.parent)
+
+    def test_missing_hit_r45_23_activates_r45_24_without_reenabling_autostart(self):
+        self.missing_hit()
+        self.activate()
+        self.assert_migrated(False)
+        self.assertFalse(self.base.parent.exists())
+
+    def test_missing_ordinary_release_keeps_its_own_profile(self):
+        self.prepare(product="welink", revisions=(3, 4))
+        shutil.rmtree(self.base.parent)
+        self.activate()
+        self.assert_migrated(True)
+        self.assertFalse((self.home / ".local/bin/hit-welink-native").exists())
+
+    def test_missing_release_rejects_downgrade_custom_and_noncanonical_pointers(self):
+        self.missing_hit()
+        def select(version="r45.24"):
+            return package_install.package_image(self.launcher, self.install, self.profile, "", self.product,
+                {"build": self.product["buildPrefix"] + "-" + version})
+        with self.assertRaisesRegex(ValueError, "拒绝降级"):
+            select("r45.18")
+        self.assertFalse(select("r45.23")[1])
+        original = self.launcher.read_bytes()
+        for invalid in (original.replace(b"integration r45.8;", b"integration;"),
+                        original.replace(b"-r*/image", b"-r45.*/image"), original + b"exit 1\n",
+                        original.replace(b"/profile'", b"/other'"), original.replace(b"# HIT", b"# WeLink"),
+                        original.replace(b"r45.23", b"r45.023"), original.replace(b"r45.23", b"r46.3"),
+                        original.replace(b"hit-welink-native-r45.23", b"welink-native-r46.3"),
+                        original.replace(b"/opt/", b"/opt/../elsewhere/"), original + b"image=/tmp/other\n"):
+            with self.subTest(pointer=invalid.splitlines()[4]), self.assertRaises((ValueError, RuntimeError)):
+                self.put(self.launcher, invalid, 0o755)
+                select()
+        self.put(self.launcher, original, 0o755)
+        self.base.parent.symlink_to(self.root / "missing")
+        with self.assertRaises((ValueError, RuntimeError)):
+            select()
+        self.base.parent.unlink()
+        self.base.mkdir(parents=True)  # Partial release: no build.json.
+        with self.assertRaisesRegex(RuntimeError, "不完整"):
+            select()
+        self.launcher.unlink()
+        self.launcher.symlink_to(self.root / "missing-launcher")
+        with self.assertRaises(RuntimeError):
+            select()
+        self.assert_retained()
+        self.assertFalse((self.profile.parent / "package-backups").exists())
+
+    @unittest.skipIf(os.geteuid() == 0, "The package entry requires an unprivileged desktop user")
+    def test_missing_release_requires_consent_and_install_lock_before_reconstruction(self):
+        from PIL import Image
+        self.missing_hit()
+        # Pin a synthetic ICO in the disposable package only. No vendor bytes or network.
+        icon = self.target / "resources/app/pedestal/resources/icon/app.ico"
+        size = self.product["vendorIconSize"]
+        Image.new("RGBA", (size, size), "red").save(icon, sizes=[(size, size)])
+        catalog = self.package / "tools/native_products.json"
+        products = json.loads(catalog.read_bytes())
+        products["hit"]["vendorIconSha256"] = seed.digest(icon)
+        catalog.write_text(json.dumps(products))
+        manifest = self.recipe()
+        for item in (self.root / "retry-recipe").iterdir():
+            item.rename(self.package / item.name)
+        shutil.rmtree(self.target.parent)
+        # Only the external acquisition boundary supplies fixture inputs. The
+        # real entry, recipe, verification, publication and activation all run.
+        command = [sys.executable, "-I", "-c", '''import shutil, sys
+from pathlib import Path
+root = Path(sys.argv.pop(1))
+sys.path.insert(0, str(root / "package"))
+import package_install
+def inputs(args):
+    if not args.accept_vendor_terms:
+        raise AssertionError("Unauthorized acquisition")
+    return shutil.copytree(root / "recipe-inputs", args.output)
+package_install.prepare_image_inputs = inputs
+sys.exit(package_install.main())
+''', str(self.root), "--no-launch"]
+        def run(*options, **env):
+            return subprocess.run([*command, *options], env=dict(self.environment, **env),
+                                  capture_output=True, text=True, timeout=10)
+        self.assertIn("--accept-vendor-terms", run("--no-gui").stderr)
+        self.put(self.root / "zenity", b'#!/bin/sh\ntest "$1" = --question && exit 1\nexit 2\n', 0o755)
+        canceled = run(DISPLAY="fixture", PATH=str(self.root) + os.pathsep + self.environment["PATH"])
+        self.assertEqual(canceled.returncode, 130, canceled.stderr)
+        with (self.install / ".native-image-install.lock").open("wb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertNotEqual(run("--no-gui", "--accept-vendor-terms").returncode, 0)
+        self.assertFalse(self.target.parent.exists())
+        self.assertEqual(self.snapshot(self.launcher), self.before[self.launcher])
+        self.assert_retained()
+        repaired = run("--no-gui", "--accept-vendor-terms")
+        self.assertEqual(repaired.returncode, 0, repaired.stdout + repaired.stderr)
+        seed.verify(self.target, manifest)
+        after = self.snapshot(self.launcher)
+        self.assertEqual(run("--no-gui").returncode, 0)
+        self.assertEqual(self.snapshot(self.launcher), after)
+        self.assert_migrated(False)
 
     def fail_after_integration(self, external_edit=False):
         # Fault injection happens only after the real installer has completed its

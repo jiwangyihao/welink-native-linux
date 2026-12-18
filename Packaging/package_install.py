@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT))
 import seed
 sys.path.insert(0, str(ROOT / "tools"))
 from acquire_image_inputs import add_input_arguments, prepare_image_inputs
+import native_product
 from native_product import assert_profile_product
 
 def package_identity(args):
@@ -77,22 +78,50 @@ def context(product):
     return home, install, profile, launcher, apm
 
 
-def installed_image(launcher, install, product):
-    if not launcher.is_file() or launcher.is_symlink():
+def installed_image(launcher, install, product, *, target=None, profile=None, apm=None):
+    """Return (image, revision); a verified repair pointer has no live revision."""
+    if launcher.parent.resolve() != launcher.parent:
+        raise RuntimeError("启动器目录不能经过符号链接。")
+    try:
+        info = launcher.lstat()
+    except FileNotFoundError:
         return None
-    text = launcher.read_text()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+        raise RuntimeError("已有启动器不是当前用户独有的普通文件。")
+    text = launcher.read_text(encoding="utf-8")
     if "# " + ("HIT" if product["id"] == "hit" else "WeLink") + " native desktop integration" not in text:
         raise RuntimeError("已有同名启动器不属于本项目，拒绝覆盖。")
     entries = [shlex.split(line[6:]) for line in text.splitlines() if line.startswith("image=")]
     if len(entries) != 1 or len(entries[0]) != 1:
         raise RuntimeError("无法识别已有原生启动器。")
     image = Path(entries[0][0])
-    if image.resolve() != image or image.parent.parent != install:
+    if (image.parent.parent != install or image.name != "image" or str(image) != entries[0][0]
+            or image.resolve() != image):
         raise RuntimeError("已有启动器指向不同安装根目录，拒绝自动迁移。")
+    try:
+        image.parent.lstat()
+    except FileNotFoundError:
+        # Only a wholly absent release can be rebuilt. Never interpret a missing
+        # build.json, package.json or executable in a surviving tree as absence.
+        if target is None:
+            raise RuntimeError("已有启动器指向的版本目录不存在，请通过软件包安装入口修复。") from None
+        from install_desktop import validate_recovery
+        validate_recovery(launcher, profile, image, target, product, apm, native_product)
+        return image, None
+    for path in (image / "resources/app/native/build.json", image / "resources/app/package.json", image / "electron"):
+        if path.resolve() != path or not path.is_file():
+            raise RuntimeError("已有原生镜像不完整或经过符号链接。")
     parsed = seed.image_identity(image, product["id"])
-    if not (image / "electron").is_file():
-        raise RuntimeError("已有原生镜像不完整。")
+    if image.parent.name != product["stateName"] + "-" + parsed["version"]:
+        raise RuntimeError("已有镜像的版本目录与构建标识不符。")
     return image, parsed["revision"]
+
+
+def package_image(launcher, install, profile, apm, product, manifest):
+    target = seed.parse_build(manifest["build"])
+    previous = installed_image(launcher, install, product, target=target, profile=profile, apm=apm or None)
+    ready = previous is not None and previous[1] is not None and previous[1] >= target["revision"]
+    return previous, ready
 
 
 def install_product_icon(home, image, product, apm, *, reuse=False):
@@ -183,6 +212,8 @@ def activate(home, profile, launcher, image, apm, previous, product):
             command.append('--system-entry')
         if previous:
             command += ["--previous-image", str(previous[0])]
+            if previous[1] is None:
+                command.append("--recover-missing")
             config_home = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
             if not config_home.is_absolute():
                 raise RuntimeError("XDG_CONFIG_HOME must be absolute.")
@@ -221,9 +252,8 @@ def activate(home, profile, launcher, image, apm, previous, product):
 def setup(args):
     manifest, product = package_identity(args)
     home, install, profile, launcher, apm = context(product)
-    previous = installed_image(launcher, install, product)
-    target_version = int(manifest["version"].split(".")[1])
-    if previous and previous[1] >= target_version:
+    previous, ready = package_image(launcher, install, profile, apm, product, manifest)
+    if ready:
         status("保留当前或更新的原生镜像，不降级、不覆盖资料")
         install_product_icon(home, previous[0], product, apm, reuse=True)
         return launcher
@@ -234,9 +264,9 @@ def setup(args):
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         destination = install / (product["stateName"] + "-" + manifest["version"])
-        if destination.is_symlink():
-            raise RuntimeError("拒绝链接形式的安装目标。")
         image = destination / "image"
+        if destination.is_symlink() or image.is_symlink():
+            raise RuntimeError("拒绝链接形式的安装目标。")
         if destination.exists():
             status("复核此前完整准备的镜像")
             seed.verify(image, manifest, bool(apm))
@@ -270,15 +300,19 @@ def setup(args):
 def gui_setup(args):
     manifest, product = package_identity(args)
     home, install, profile, launcher, apm = context(product)
-    previous = installed_image(launcher, install, product)
-    if previous and previous[1] >= int(manifest["version"].split(".")[1]):
+    previous, ready = package_image(launcher, install, profile, apm, product, manifest)
+    if ready:
         install_product_icon(home, previous[0], product, apm, reuse=True)
         return launcher
     image = install / (product["stateName"] + "-" + manifest["version"]) / "image"
-    if not image.exists() and not args.accept_vendor_terms:
+    accepted = args.accept_vendor_terms
+    if not image.exists() and not accepted:
         if subprocess.run(["zenity", "--question", "--title=WeLink Native 首次安装", "--width=520", "--text=" + consent(product)]).returncode:
             raise InterruptedError("用户取消安装，未修改原有安装或资料。")
-    arguments = [sys.executable, "-I", str(Path(__file__).resolve()), "--no-gui", "--no-launch", "--accept-vendor-terms"]
+        accepted = True
+    arguments = [sys.executable, "-I", str(Path(__file__).resolve()), "--no-gui", "--no-launch"]
+    if accepted:
+        arguments.append("--accept-vendor-terms")
     for name in ("cache", "vendor_installer", "hrtc_bundle", "background_archive", "background_license"):
         value = getattr(args, name)
         if value is not None:
