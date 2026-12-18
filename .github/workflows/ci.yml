@@ -72,8 +72,8 @@ jobs:
           sys.path.insert(0, 'NativeBuild/ffi')
           from assemble import verify_elf32
           paths = sorted(p for p in Path('.work/native-libs').iterdir() if p.is_file() and not p.name.startswith('.'))
-          if len(paths) != 16:
-              raise RuntimeError(f'Expected 16 non-checker native targets, found {len(paths)}')
+          if len(paths) != 17:
+              raise RuntimeError(f'Expected 17 non-checker native targets, found {len(paths)}')
           for path in paths:
               verify_elf32(path)
           print(f'PASS ELF32/i386 headers for {len(paths)} real native targets; FFI assembly verified both addon headers.')
