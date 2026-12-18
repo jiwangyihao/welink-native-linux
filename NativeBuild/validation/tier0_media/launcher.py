@@ -3,16 +3,21 @@
 
 Outer modes: --plan ABSOLUTE_JSON --mode validate|probe|run [--control-stdin].
 validate performs only metadata/hash validation. probe starts only owned synthetic
-participants. run requires a cold original image/profile and a parent-approved
-Chromium sandbox proof; it executes the unchanged image/launch-welink. Chromium uses the same software-render flags as the genuine proof plus
---disable-setuid-sandbox (NNP cannot elevate setuid); namespace/seccomp/GPU sandbox stay enabled.
-No APM identity, broad host-root bind, shared media socket, or host launch service
-is provided. Every subprocess inherits the mount/user/IPC/Landlock boundary.
+participants. run requires a cold original image/profile and fresh private-graph
+approval. Persistent WeLink binds the original HOME and verifies the real app's
+surface and role-specific sandbox before recording; it never opens a fixture
+profile. Other configurations retain their separate renderer-proof gate.
+The unchanged launcher uses shared CPU flags plus --disable-setuid-sandbox
+(NNP cannot elevate setuid); namespace/seccomp/GPU protections stay enabled.
+Native mode uses host system libraries. Explicit APM mode uses only pinned,
+installed APM runtime layers; neither mode exposes shared media or host launch
+services. Every subprocess inherits the mount/user/IPC/Landlock boundary.
 
-All output is JSONL. app_started means the original Electron exec was observed,
-not UI/login/meeting readiness. Graph receipts are retained verbatim and never
-promoted to a peer-reception claim. This tool neither inspects profile contents
-nor changes permissions, defaults, installed launchers, or application settings.
+All output is JSONL. application_verified is actual persistent UI/role evidence,
+not an authenticated-login or peer-reception claim. app_started reports the
+original Electron exec; only its explicit ui_ready field reports UI evidence.
+Profile reads are ownership metadata only. No permissions, defaults, installed
+launchers, or application settings are changed by this boundary.
 """
 import argparse
 import ctypes
@@ -29,6 +34,7 @@ import selectors
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -41,18 +47,37 @@ XAUTH = VIDEO = VIDEO_SYS = NETWORK_HELPER = GATE = None
 VIDEO_LABEL = ENTRY_HASH = SUPERVISOR_HASH = FIXTURE_HASH = VERIFIER_SOURCE_HASH = None
 NETWORK_HELPER_HASH = GUEST_NET = GUEST_DNS = DISPLAY = HOSTNAME = None
 IDENTITY = None
+PERSISTENT = False
 NS = Path("/run/tier0-media")
 RX = "tier0.synthetic.rx"
 BASE_ENV = {}
-RENDER_FLAGS = ("--use-gl=angle", "--use-angle=swiftshader", "--disable-dev-shm-usage", "--disable-gpu-memory-buffer-video-frames")
+RENDER_FLAGS = ("--use-gl=angle", "--use-angle=swiftshader", "--disable-dev-shm-usage", "--disable-gpu-memory-buffer-video-frames", "--disable-gpu-compositing")
+# ANGLE's SwiftShader selection does not control Mesa's separate GL/GBM paths.
+# Keep those on the installed CPU rasterizer too; no DRM access or sandbox
+# relaxation is needed or granted by this shared proof/account-launch policy.
+GRAPHICS_ENV = {"LIBGL_ALWAYS_SOFTWARE": "1", "GBM_ALWAYS_SOFTWARE": "1", "GALLIUM_DRIVER": "llvmpipe"}
+
+
+def require_graphics_environment(value):
+    require(value == GRAPHICS_ENV, "Software graphics environment differs from the contained launch policy")
+
+
+def require_renderer_presentation(proof):
+    features = proof.get("gpuFeatureStatus")
+    require(isinstance(features, dict) and features.get("gpu_compositing") == "disabled_software",
+            "Genuine renderer did not observe the required CPU compositor")
+    surface = proof.get("surface")
+    require(proof.get("windowVisible") is True and isinstance(surface, dict) and surface.get("visibility") == "visible",
+            "Genuine renderer surface was not visibly presented")
 
 
 def configure(plan):
     global RUN, UID, HOME, IMAGE, ENTRY, REAL_ENTRY, SUPERVISOR, PROFILE, ARTIFACT_PARENT
     global XAUTH, VIDEO, VIDEO_SYS, VIDEO_LABEL, ENTRY_HASH, SUPERVISOR_HASH, FIXTURE_HASH
     global VERIFIER_SOURCE_HASH, NETWORK_HELPER, NETWORK_HELPER_HASH, GUEST_NET, GUEST_DNS
-    global GATE, BASE_ENV, IDENTITY, DISPLAY, HOSTNAME
+    global GATE, BASE_ENV, IDENTITY, DISPLAY, HOSTNAME, PERSISTENT
     config = plan["config"]
+    PERSISTENT = plan["config"].get("schema") == "tier0-media-config/v3"
     RUN, UID, IDENTITY = config["run_id"], config["uid"], plan["identity"]
     HOME, IMAGE, PROFILE, ARTIFACT_PARENT = (Path(config[k]) for k in ("home", "image", "profile", "artifact_parent"))
     ENTRY = IMAGE / "launch-welink"
@@ -69,7 +94,7 @@ def configure(plan):
     DISPLAY, HOSTNAME = config["display"], config["hostname"]
     GATE = PROFILE.parent / ".welink-native-profile-gates" / (hashlib.sha256(os.fsencode(PROFILE)).hexdigest() + ".lock")
     BASE_ENV = {"PATH": "/usr/bin:/bin", "HOME": str(HOME), "USER": config["user"], "LOGNAME": config["user"],
-                "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
+                "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1", **GRAPHICS_ENV}
 
 
 def policy_module():
@@ -160,6 +185,19 @@ def regular_fd(path, executable=False, owned=True):
     except BaseException:
         os.close(fd)
         raise
+
+def close_inherited_descriptors(plan_fd):
+    # overlay-src uses inherited O_PATH descriptors. Once mounts exist they are
+    # no longer needed, and retaining one would expose its original host tree.
+    for name in os.listdir("/proc/self/fd"):
+        fd = int(name)
+        if fd > 2 and fd != plan_fd:
+            try:
+                os.close(fd)
+            except OSError as error:
+                if error.errno != errno.EBADF:
+                    raise
+
 
 
 def digest_fd(fd):
@@ -342,7 +380,24 @@ def ensure_cold():
             exe = os.readlink(f"/proc/{name}/exe").removesuffix(" (deleted)")
         except OSError:
             continue
-        require(exe != str(IMAGE / "electron"), "Original image is still running (PID " + name + "); parent must cold-stop it first")
+        normal_welink = PERSISTENT and Path(exe).name == "electron" and Path(exe).parent.name == "image" and \
+            Path(exe).parent.parent.parent == HOME / ".local/opt" and Path(exe).parent.parent.name.startswith("welink-native-r46.")
+        require(exe != str(IMAGE / "electron") and not normal_welink,
+                "Normal WeLink image is still running (PID " + name + "); parent must cold-stop only WeLink first")
+
+def prepare_profile_gate():
+    # Use the unchanged update_supervisor.open_profile_gate path/metadata contract.
+    # First APM launch need not have run an account app to provision this inode.
+    GATE.parent.mkdir(mode=0o700, exist_ok=True)
+    private_dir(GATE.parent)
+    fd = os.open(GATE, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == UID and info.st_nlink == 1 and not info.st_mode & 0o077,
+                "Original profile gate metadata mismatch")
+    finally:
+        os.close(fd)
+
 
 
 def approval_for(plan, launcher_hash):
@@ -351,10 +406,15 @@ def approval_for(plan, launcher_hash):
     require(approval_path.is_relative_to(ARTIFACT_PARENT), "Approval must be a private owned artifact")
     approval = policy.load_json(approval_path, private=True)
     policy.check_fresh(approval.get("identity"), approval.get("expires_monotonic"), expected=plan["identity"])
-    require(approval.get("schema") == "tier0-media-approval/v1" and approval.get("parent_verified") is True,
-            "Explicit parent approval is missing")
+    persistent = policy.is_persistent(plan["config"])
+    require(approval.get("schema") == ("tier0-media-approval/v2" if persistent else "tier0-media-approval/v1") and
+            approval.get("parent_verified") is True, "Explicit matching parent approval is missing")
+    if persistent:
+        require(approval.get("renderer_policy") == "actual-persistent-application-before-recording" and
+                "renderer_root" not in approval, "Persistent startup cannot use an empty-profile renderer proof")
     require(approval.get("render_flags") == list(RENDER_FLAGS), "Renderer proof flags differ from account launch")
-    for mode in ("renderer", "probe"):
+    require_graphics_environment(approval.get("graphics_environment"))
+    for mode in (("probe",) if persistent else ("renderer", "probe")):
         root = Path(approval[mode + "_root"])
         require(root.parent == ARTIFACT_PARENT, "Proof root escaped private artifacts")
         for relative in ("launch-receipt.json", "guardian-receipt.json", "state/launcher-inside-receipt.json"):
@@ -367,12 +427,17 @@ def approval_for(plan, launcher_hash):
                 inside.get("launcher_sha256") == launcher_hash and inside.get("boundary", {}).get("passed") is True,
                 "Wrong proof mode, launcher or boundary")
         require(inside["boundary"].get("video") == approval.get("video"), "Proof loopback identity mismatch")
+        policy.apm_module().require_receipt(plan["config"], inside["boundary"], policy)
+        policy.require_persistent_receipt(plan["config"], inside["boundary"])
+        require_graphics_environment(inside["boundary"].get("graphics_environment"))
         if mode == "renderer":
             evidence = root / "state/chromium-renderer-evidence.json"
             surface = root / "state/chromium-renderer-surface.png"
             require(policy.digest(evidence) == approval["evidence"]["renderer/evidence"] and
                     policy.digest(surface) == approval["evidence"]["renderer/surface"], "Renderer surface/evidence changed")
             proof = policy.load_json(evidence)
+            require_graphics_environment(proof.get("graphicsEnvironment"))
+            require_renderer_presentation(proof)
             chromium = proof.get("chromium", {})
             require(proof.get("success") is True and proof.get("renderFlags") == list(RENDER_FLAGS) and
                     proof.get("accountProfileUsed") is False and proof.get("mediaRequested") is False and
@@ -412,6 +477,8 @@ def validate(path, mode, offline=False):
             plan["expires_monotonic"] == session["expires_monotonic"], "Plan differs from preparation session")
     require(plan["schema"] == "tier0-media-plan/v1" and plan["mode"] in ("renderer", "probe", "run") and
             (mode == "validate" or mode == plan["mode"]), "Plan mode mismatch")
+    require(not policy.is_persistent(plan["config"]) or plan["mode"] != "renderer",
+            "Persistent WeLink must inspect the actual application, never an empty renderer fixture")
     configure(plan)
     require(plan["run"] == RUN and plan["app_entry"] == str(ENTRY) and plan["profile"] == str(PROFILE), "Original entry/profile mismatch")
     require(type(plan["seconds"]) is int and 60 <= plan["seconds"] <= 1800, "seconds must be 60..1800")
@@ -433,6 +500,12 @@ def validate(path, mode, offline=False):
     require(plan["sha256"] == expected and all(plan[key] == str(value) for key, value in inputs.items() if key != "launcher"),
             "Plan binary/fixture/source paths or hashes changed")
     plan["_inputs"] = {key: str(value) for key, value in inputs.items()}
+    if "apm" in plan["config"]:
+        plan["_apm_mounts"] = policy.apm_module().mount_layout(plan["config"]["apm"])
+        plan["_apm_sources"] = {name: policy.digest(sources / name) for name in ("policy.py", "apm.py")}
+    if policy.is_persistent(plan["config"]):
+        plan["_persistent_sources"] = {name: policy.digest(sources / name) for name in
+                                       ("policy.py", "apm.py", "renderer.py", "renderer.cjs")}
     if plan["mode"] == "run":
         require(plan.get("cold_launch_ack") == RUN, "Parent cold-launch acknowledgement required")
         plan["_approval"] = approval_for(plan, expected["launcher"])
@@ -441,7 +514,10 @@ def validate(path, mode, offline=False):
     if offline:
         return plan
     require(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"), "pidfd support required")
-    for tool in ("bwrap", "python3", "unshare", "nsenter", "ip", "pipewire", "pw-dump", "xdg-dbus-proxy", "timeout"):
+    tools = ("bwrap", "python3", "unshare", "nsenter", "ip", "xdg-dbus-proxy", "timeout")
+    if "apm" not in plan["config"]:
+        tools += ("pipewire", "pw-dump")
+    for tool in tools:
         require(os.access("/usr/bin/" + tool, os.X_OK), "Missing required executable: " + tool)
     require(os.access("/sbin/nft", os.X_OK), "nft required only inside owned netns")
     require(stat.S_ISSOCK(Path(f"/run/user/{UID}/bus").lstat().st_mode), "Session bus unavailable")
@@ -501,6 +577,47 @@ def seccomp_probe():
     require(os.waitstatus_to_exitcode(code) == 0, "NNP/seccomp kernel probe failed")
 
 
+def persistent_home_arguments(plan, mode):
+    """Bind the original HOME; masks hide protected products, not substitute state."""
+    argv = ["--ro-bind", str(HOME), str(HOME)]
+    for path, kind in plan["config"]["persistent"]["blocked_home"].items():
+        if kind == "directory":
+            argv += ["--perms", "0000", "--tmpfs", path, "--remount-ro", path]
+        else:
+            argv += ["--ro-bind", "/dev/null", path]
+    if mode == "run":
+        argv += ["--bind", str(PROFILE.parent), str(PROFILE.parent)]
+    return argv
+
+
+def persistent_boundary(plan):
+    policy = policy_module()
+    expected = plan["config"]["persistent"]
+    root_info = Path("/").stat()
+    require(root_info.st_uid == UID and not root_info.st_mode & 0o022,
+            "Persistent namespace root must retain mapped desktop ownership without shared writes")
+    directories = {path: policy.directory_identity(path, UID) for path in expected["directories"]}
+    require(directories == expected["directories"], "Original persistent HOME/profile directory identity changed in the namespace")
+    mounts = policy.apm_module().mount_records(Path("/proc/self/mountinfo").read_text())
+    require("ro" in mounts.get(str(HOME), {}).get("options", []), "Real HOME must be a read-only bind, never temporary storage")
+    require(mounts.get(str(HOME), {}).get("type") != "tmpfs", "Persistent HOME was replaced with tmpfs")
+    for path, kind in expected["blocked_home"].items():
+        info = Path(path).lstat()
+        record = mounts.get(path, {})
+        require("ro" in record.get("options", []), "Protected product/media mask is not read-only")
+        require((kind == "directory" and stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0 and record.get("type") == "tmpfs") or
+                (kind == "file" and stat.S_ISCHR(info.st_mode) and info.st_rdev == os.makedev(1, 3)),
+                "Protected product/media endpoint was exposed: " + path)
+    writable = plan["mode"] == "run"
+    require(("rw" in mounts.get(str(PROFILE.parent), {}).get("options", [])) == writable,
+            "Persistent WeLink state has the wrong probe/account mount mode")
+    require(policy.load_json(PROFILE / ".native-product.json", private=True) ==
+            {"format": 1, "product": "welink", "apmPackage": None} and
+            policy.digest(PROFILE / ".native-product.json") == expected["marker_sha256"], "Normal WeLink profile identity changed")
+    return {"descriptor_sha256": policy.object_hash(expected), "directories": directories,
+            "real_home_bound": True, "protected_home_masked": True, "profile_writable": writable}
+
+
 def boundary_probe(plan):
     outer = plan["_outer"]
     require(namespace(os.getpid(), "mnt") != outer["mnt"] and namespace(os.getpid(), "user") != outer["user"], "User/mount isolation missing")
@@ -511,6 +628,8 @@ def boundary_probe(plan):
         require(not os.path.lexists(path), "Shared media/service endpoint leaked: " + path)
     cameras = sorted(item.name for item in Path("/dev").glob("video*"))
     require(cameras == [VIDEO.name], "Unexpected camera device view")
+    graphics_environment = {name: os.environ.get(name) for name in GRAPHICS_ENV}
+    require_graphics_environment(graphics_environment)
     verify_video(expected=plan["_video"])
     for suffix in ("root", "fd/" + str(plan["_outside_fd"]), "ns/mnt"):
         try:
@@ -532,12 +651,22 @@ def boundary_probe(plan):
         sock.close()
     nested = subprocess.run(["/usr/bin/unshare", "--user", "--map-root-user", "--pid", "--net", "--fork", "/usr/bin/true"], env=BASE_ENV, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=5, check=False)
     require(nested.returncode == 0, "Genuine nested user/PID/network namespaces are unavailable")
+    runtime = {"kind": "native"}
+    if "apm" in plan["config"]:
+        policy = policy_module()
+        apm = policy.apm_module()
+        runtime = apm.inside(plan, policy)
+        # Never inherit labels from the host. Only observed installed mounts and
+        # pinned runtime bytes authorize the APM launcher context for children.
+        BASE_ENV.update(apm.environment(plan["config"]["apm"]))
     seccomp_probe()
-    return {"passed": True, "supervisor": proc_info(os.getpid()), "namespaces": {name: namespace(os.getpid(), name) for name in ("user", "mnt", "pid", "net", "ipc", "uts")}, "status": status_fields(os.getpid()), "host_pid_semantics": True, "private_mount_user_ipc_network": True, "external_proc_denied": True, "external_abstract_unix_denied": True, "nested_user_pid_net": True, "nnp_seccomp_kernel": True, "chromium_renderer_proof": "parent-owned; not inferred from kernel probe", "video": plan["_video"], "trust": "Pinned-build synthetic media boundary; co-resident host UID and display/session services are trusted, not a hostile-code sandbox"}
+    persistent = persistent_boundary(plan) if PERSISTENT else None
+    return {"passed": True, "supervisor": proc_info(os.getpid()), "namespaces": {name: namespace(os.getpid(), name) for name in ("user", "mnt", "pid", "net", "ipc", "uts")}, "status": status_fields(os.getpid()), "host_pid_semantics": True, "private_mount_user_ipc_network": True, "external_proc_denied": True, "external_abstract_unix_denied": True, "nested_user_pid_net": True, "nnp_seccomp_kernel": True, "chromium_renderer_proof": "actual role-aware application observation before admission" if PERSISTENT else "parent-owned; not inferred from kernel probe", "video": plan["_video"], "runtime": runtime, "persistent": persistent, "graphics_environment": graphics_environment, "trust": "Pinned-build synthetic media boundary; co-resident host UID and display/session services are trusted, not a hostile-code sandbox"}
 
 
 def inner(plan_fd, mode, deadline):
     require(Path(__file__).resolve() == NS / "code/launcher.py", "Internal entry is only valid in the constructed namespace")
+    close_inherited_descriptors(plan_fd)
     seals = fcntl.fcntl(plan_fd, fcntl.F_GET_SEALS)
     require(seals & 15 == 15, "Internal plan descriptor is not sealed")
     os.lseek(plan_fd, 0, os.SEEK_SET)
@@ -580,6 +709,7 @@ def inner(plan_fd, mode, deadline):
     graph_eof = False
     error = None
     log = None
+    renderer_monitor = None
     try:
         result["boundary"] = boundary_probe(plan)
         scope_witness.close()
@@ -609,6 +739,8 @@ def inner(plan_fd, mode, deadline):
             require(graph_ready or now() < ready_deadline, "Private graph readiness deadline expired")
             if app is not None and app.poll() is not None:
                 raise Refusal("Original app main exited; contained relaunch/update/URI reuse is not accepted by this finite run")
+            if renderer_monitor is not None:
+                renderer_monitor.check()
             for key, _mask in selector.select(timeout=min(0.2, max(0, deadline - now()))):
                 kind = key.data
                 data = os.read(key.fileobj.fileno(), 65536)
@@ -633,6 +765,9 @@ def inner(plan_fd, mode, deadline):
                             graph.stdin.flush()
                             continue
                         require(mode == "run" and graph_ready and app is not None, "Record control requires admitted app")
+                        if PERSISTENT:
+                            require(renderer_monitor is not None, "Actual application renderer evidence is required before recording")
+                            renderer_monitor.check(force=True)
                         seconds = value.get("seconds")
                         require(type(seconds) is int and 1 <= seconds <= 30, "Invalid record duration")
                         graph.stdin.write(encoded({"command": "record", "seconds": seconds}))
@@ -649,7 +784,10 @@ def inner(plan_fd, mode, deadline):
                             ensure_cold()
                             app_env = dict(BASE_ENV, **MEDIA_ENV, DISPLAY=DISPLAY, XAUTHORITY=str(XAUTH), DBUS_SESSION_BUS_ADDRESS="unix:path=" + str(NS / "bus"), DBUS_SYSTEM_BUS_ADDRESS="unix:path=" + str(NS / "no-system-bus"), WELINK_NATIVE_PROFILE_DIR=str(PROFILE), WELINK_NATIVE_PROFILE_GATE_FD=str(gate_fd), XDG_CONFIG_HOME=str(HOME / ".config"), XDG_DATA_HOME=str(HOME / ".local/share"), XDG_CACHE_HOME=str(HOME / ".cache"), NO_AT_BRIDGE="1", GTK_USE_PORTAL="0")
                             log = open(NS / "logs/app.log", "xb", buffering=0)
-                            app = subprocess.Popen([str(ENTRY), "--disable-setuid-sandbox", *RENDER_FLAGS], env=app_env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, close_fds=True, pass_fds=(gate_fd,))
+                            arguments = [str(ENTRY), "--disable-setuid-sandbox", *RENDER_FLAGS]
+                            if PERSISTENT:
+                                arguments.append("--inspect=127.0.0.1:0")
+                            app = subprocess.Popen(arguments, env=app_env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, close_fds=True, pass_fds=(gate_fd,))
                             identity = proc_info(app.pid)
                             require(identity is not None, "App launch process vanished")
                             exec_deadline = min(deadline, now() + 10)
@@ -665,10 +803,36 @@ def inner(plan_fd, mode, deadline):
                             require(proc_info(app.pid) == identity, "Original main PID identity changed during exec")
                             require(namespace(app.pid, "mnt") == namespace(os.getpid(), "mnt") and namespace(app.pid, "user") == namespace(os.getpid(), "user"), "Main process escaped launch namespaces")
                             require(status_fields(app.pid).get("NoNewPrivs") == "1", "Main process lost NNP")
+                            # Admit ownership for ordinary startup audio, not UI/sandbox
+                            # acceptance. Recording still requires actual app evidence.
                             graph.stdin.write(encoded({"command": "admit", "pid": app.pid, "start_ticks": identity["start_ticks"]}))
                             graph.stdin.flush()
+                            if PERSISTENT:
+                                import importlib.util
+                                spec = importlib.util.spec_from_file_location("tier0_actual_renderer", NS / "code/renderer.py")
+                                observer = importlib.util.module_from_spec(spec)
+                                spec.loader.exec_module(observer)
+                                def inspection_lifetime():
+                                    require(app.poll() is None and graph.poll() is None, "App/private graph exited during actual surface inspection")
+                                    for selected, _flags in selector.select(0):
+                                        if selected.data != "control":
+                                            continue
+                                        chunk = os.read(selected.fileobj.fileno(), 65536)
+                                        require(chunk, "Parent lifetime/control channel closed during application inspection")
+                                        buffers["control"].extend(chunk)
+                                        require(len(buffers["control"]) <= MAX_JSON, "Oversized startup control")
+                                        while b"\n" in buffers["control"]:
+                                            command, _, rest = buffers["control"].partition(b"\n")
+                                            buffers["control"][:] = rest
+                                            command = json.loads(command)
+                                            require(isinstance(command, dict) and command.get("command") == "stop", "Recording requires verified actual application evidence")
+                                            raise Refusal("Parent stopped actual application inspection before recording")
+                                renderer_monitor = observer.ActualApplication(sys.modules[__name__], plan, app, deadline, inspection_lifetime)
+                                result["renderer"] = renderer_monitor.prove()
+                                emit("application_verified", renderer_evidence_sha256=digest(NS / "state/chromium-renderer-evidence.json"),
+                                     profile=str(PROFILE), ui_ready=True, role_aware_sandbox=True)
                             result["app"] = identity
-                            emit("app_started", **identity, executable=str(IMAGE / "electron"), profile=str(PROFILE), ui_ready=False)
+                            emit("app_started", **identity, executable=str(IMAGE / "electron"), profile=str(PROFILE), ui_ready=PERSISTENT)
                     elif event == "receipt":
                         graph_receipt = True
                         result["graph_receipt"] = value
@@ -685,6 +849,8 @@ def inner(plan_fd, mode, deadline):
         emit("error", scope="inner", error=error)
     finally:
         scope_witness.close()
+        if renderer_monitor is not None:
+            renderer_monitor.close()
         if graph is not None and graph.poll() is None:
             try:
                 graph.stdin.write(encoded({"command": "stop"}))
@@ -751,24 +917,47 @@ def create_memfd(value):
 
 def build_command(plan, mode, deadline, proxy_path, plan_fd, opened):
     root = Path(plan["run_root"])
-    argv = ["/usr/bin/bwrap", "--unshare-user", "--uid", str(UID), "--gid", str(os.getgid()), "--unshare-ipc", "--unshare-net", "--unshare-uts", "--hostname", HOSTNAME, "--cap-drop", "ALL", "--new-session", "--die-with-parent", "--clearenv", "--tmpfs", "/", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/run", "--tmpfs", "/tmp", "--dir", "/sys", "--dir", "/etc", "--ro-bind", "/usr", "/usr"]
-    for name in ("bin", "sbin", "lib", "lib64"):
-        source = Path("/" + name)
-        if source.is_symlink():
-            argv += ["--symlink", os.readlink(source), str(source)]
-        else:
-            argv += ["--ro-bind", str(source), str(source)]
-    for path in ("/etc/ssl", "/etc/fonts", "/etc/hosts", "/etc/nsswitch.conf", "/etc/passwd", "/etc/group", "/etc/localtime", "/etc/ld.so.cache", "/etc/machine-id"):
-        require(os.path.exists(path), "Required system data missing: " + path)
-        argv += ["--ro-bind", path, path]
+    argv = ["/usr/bin/bwrap", "--unshare-user", "--uid", str(UID), "--gid", str(os.getgid()), "--unshare-ipc", "--unshare-net", "--unshare-uts", "--hostname", HOSTNAME, "--cap-drop", "ALL", "--new-session", "--die-with-parent", "--clearenv"]
+    # A host-root bind exposes its unmapped root UID to strict SDK path walkers.
+    # Only the namespace root is private; persistent HOME/profile stay bound in place.
+    argv += ["--perms", "0755", "--tmpfs", "/", "--dir", "/sys", "--dir", "/etc"]
+    argv += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/run", "--tmpfs", "/tmp"]
+    if "apm" in plan["config"]:
+        policy = policy_module()
+        argv += policy.apm_module().mount_arguments(plan["config"]["apm"], policy, opened)
+        for name, sha in plan["_apm_sources"].items():
+            fd = regular_fd(Path(__file__).with_name(name).resolve(strict=True))
+            require(digest_fd(fd) == sha, "APM boundary source changed: " + name)
+            opened.append(fd)
+            argv += ["--ro-bind-fd", str(fd), str(NS / "code" / name)]
+    else:
+        argv += ["--ro-bind", "/usr", "/usr"]
+        for name in ("bin", "sbin", "lib", "lib64"):
+            source = Path("/" + name)
+            if source.is_symlink():
+                argv += ["--symlink", os.readlink(source), str(source)]
+            else:
+                argv += ["--ro-bind", str(source), str(source)]
+        for path in ("/etc/ssl", "/etc/fonts", "/etc/hosts", "/etc/nsswitch.conf", "/etc/passwd", "/etc/group", "/etc/localtime", "/etc/ld.so.cache", "/etc/machine-id"):
+            require(os.path.exists(path), "Required system data missing: " + path)
+            argv += ["--ro-bind", path, path]
     argv += ["--ro-bind", str(root / "resolv.conf"), "/etc/resolv.conf"]
-    argv += ["--dir", str(HOME), "--dir", str(HOME / ".config"), "--dir", str(HOME / ".cache"), "--dir", str(HOME / ".local/share"), "--dir", str(NS), "--dir", str(NS / "code")]
+    if PERSISTENT:
+        argv += persistent_home_arguments(plan, mode)
+        for name, sha in plan["_persistent_sources"].items():
+            fd = regular_fd(Path(__file__).with_name(name).resolve(strict=True))
+            require(digest_fd(fd) == sha, "Persistent boundary source changed: " + name)
+            opened.append(fd)
+            argv += ["--ro-bind-fd", str(fd), str(NS / "code" / name)]
+    else:
+        argv += ["--dir", str(HOME), "--dir", str(HOME / ".config"), "--dir", str(HOME / ".cache"), "--dir", str(HOME / ".local/share")]
+    argv += ["--dir", str(NS), "--dir", str(NS / "code")]
     for leaf in ("pw", "pulse", "xdg"):
         argv += ["--perms", "0700", "--tmpfs", str(NS / leaf)]
     argv += ["--ro-bind", str(IMAGE), str(IMAGE), "--bind", str(ARTIFACT_PARENT), str(ARTIFACT_PARENT), "--bind", str(root / "config"), str(NS / "config"), "--bind", str(root / "state"), str(NS / "state"), "--bind", str(root / "logs"), str(NS / "logs")]
     argv += ["--dev-bind", str(VIDEO), str(VIDEO), "--ro-bind", str(VIDEO_SYS), str(VIDEO_SYS), "--symlink", "../../devices/virtual/video4linux/" + VIDEO.name, str(Path("/sys/class/video4linux") / VIDEO.name)]
     argv += ["--ro-bind", "/tmp/.X11-unix/X" + DISPLAY[1:], "/tmp/.X11-unix/X" + DISPLAY[1:], "--ro-bind", str(XAUTH), str(XAUTH), "--ro-bind", str(proxy_path), str(NS / "bus")]
-    if mode == "run":
+    if mode == "run" and not PERSISTENT:
         argv += ["--bind", str(PROFILE), str(PROFILE), "--bind", str(GATE.parent), str(GATE.parent)]
     aliases = {"launcher": "code/launcher.py", "graph_script": "code/graph.py", "native_owner_exe": "code/native-owner", "verifier_exe": "code/verifier", "fixture": "fixture.wav"}
     for key, relative in aliases.items():
@@ -802,6 +991,99 @@ def host_addresses():
             result.append({"ifindex": int(link["ifindex"]), "address": str(local), "prefixlen": prefix, "family": local.version})
     require(result, "No host address snapshot available")
     return sorted(result, key=lambda item: (item["ifindex"], item["family"], item["address"], item["prefixlen"]))
+
+
+def wireless_status_only(data, sender_pid, interface_ids):
+    """WEXT status notifications carry no address or link-state mutation."""
+    if sender_pid != 0 or not data:
+        return False
+    offset = 0
+    while offset < len(data):
+        if len(data) - offset < 32:
+            return False
+        length, kind, flags, sequence, sender = struct.unpack_from("=IHHII", data, offset)
+        padded = (length + 3) & ~3
+        if (length < 32 or padded > len(data) - offset or kind != 16 or
+                flags != 0 or sequence != 0 or sender != 0):
+            return False
+        _family, _pad, _hardware, index, _link_flags, change = struct.unpack_from("=BBHiII", data, offset + 16)
+        if index not in interface_ids or change != 0:
+            return False
+        position, end = offset + 32, offset + length
+        attributes = set()
+        while position < end:
+            if end - position < 4:
+                return False
+            size, tag = struct.unpack_from("=HH", data, position)
+            if size < 4 or position + size > end or tag not in (3, 11) or tag in attributes:
+                return False
+            value = data[position + 4:position + size]
+            if tag == 3 and not (2 <= len(value) <= 16 and value[-1:] == b"\0" and value.count(b"\0") == 1):
+                return False
+            if tag == 11 and len(value) < 4:
+                return False
+            attributes.add(tag)
+            position += (size + 3) & ~3
+        if position != end or attributes != {3, 11}:
+            return False
+        offset += padded
+    return offset == len(data)
+
+
+def ipv6_lifetime_refresh_only(data, sender_pid, known_addresses):
+    """Accept only kernel renewals of IPv6 destinations already denied at startup."""
+    if sender_pid != 0 or not data:
+        return False
+    offset = 0
+    while offset < len(data):
+        if len(data) - offset < 24:
+            return False
+        length, kind, flags, sequence, sender = struct.unpack_from("=IHHII", data, offset)
+        padded = (length + 3) & ~3
+        if (length < 24 or padded > len(data) - offset or kind != 20 or
+                flags != 0 or sequence != 0 or sender != 0):
+            return False
+        family, prefix, address_flags, scope, index = struct.unpack_from("=BBBBI", data, offset + 16)
+        if family != socket.AF_INET6 or address_flags != 0 or scope != 0:
+            return False
+        position, end = offset + 24, offset + length
+        attributes = {}
+        while position < end:
+            if end - position < 4:
+                return False
+            size, tag = struct.unpack_from("=HH", data, position)
+            if tag not in (1, 6, 8) or tag in attributes or size != {1: 20, 6: 20, 8: 8}[tag] or position + size > end:
+                return False
+            attributes[tag] = data[position + 4:position + size]
+            position += (size + 3) & ~3
+        if position != end or set(attributes) != {1, 6, 8}:
+            return False
+        preferred, valid = struct.unpack_from("=II", attributes[6])
+        full_flags = struct.unpack("=I", attributes[8])[0]
+        # IFA_F_NOPREFIXROUTE is high-bit metadata, not a new destination.
+        if valid == 0 or preferred > valid or full_flags not in (0, 0x200):
+            return False
+        if (index, prefix, attributes[1]) not in known_addresses:
+            return False
+        offset += padded
+    return offset == len(data)
+
+
+def drain_host_network_events(watcher, interface_ids, known_ipv6):
+    wireless = renewals = 0
+    for _ in range(64):
+        try:
+            data, _ancillary, flags, peer = watcher.recvmsg(65536, 0, socket.MSG_DONTWAIT)
+        except BlockingIOError:
+            return wireless, renewals
+        complete = not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+        if complete and peer == (0, 1) and wireless_status_only(data, peer[0], interface_ids):
+            wireless += 1
+        elif complete and peer == (0, 0x100) and ipv6_lifetime_refresh_only(data, peer[0], known_ipv6):
+            renewals += 1
+        else:
+            raise Refusal("Host network link/address event; forwarding stopped rather than accepting a stale deny snapshot")
+    raise Refusal("Host network notification queue exceeded the bounded drain")
 
 
 def network_policy(addresses):
@@ -909,10 +1191,35 @@ def run_outer(plan, mode, control_stdin):
     network_exit = None
     watcher = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW | socket.SOCK_CLOEXEC, socket.NETLINK_ROUTE)
     try:
-        # Subscribe BEFORE the address snapshot. Any host link/address event
-        # terminates forwarding; policy is never silently refreshed mid-run.
+        if mode == "run":
+            prepare_profile_gate()
+        # Subscribe before freezing the deny set. Status/lifetime notifications
+        # may not introduce an address; topology changes never refresh policy silently.
         watcher.bind((0, 0x111))  # LINK | IPV4_IFADDR | IPV6_IFADDR
         addresses = host_addresses()
+        interface_ids = frozenset(item["ifindex"] for item in addresses)
+        known_ipv6 = frozenset((item["ifindex"], item["prefixlen"], ipaddress.IPv6Address(item["address"]).packed)
+                              for item in addresses if item["family"] == 6)
+        result["ignored_wireless_status_notifications"] = 0
+        result["ignored_ipv6_lifetime_refresh_notifications"] = 0
+
+        def check_host_network():
+            nonlocal network_exit
+            try:
+                counts = drain_host_network_events(watcher, interface_ids, known_ipv6)
+            except BaseException:
+                if network_exit is not None:
+                    os.close(network_exit)
+                    network_exit = None
+                raise
+            for kind, ignored in (("wireless_status", counts[0]), ("ipv6_lifetime_refresh", counts[1])):
+                if ignored:
+                    result["ignored_" + kind + "_notifications"] += ignored
+                    row = encoded({"event": kind + "_ignored", "run": RUN, "identity": IDENTITY,
+                                   "monotonic": now(), "notifications": ignored})
+                    os.write(event_fd, row)
+                    os.write(1, row)
+
         import importlib.util
         spec = importlib.util.spec_from_file_location("tier0_video", Path(__file__).with_name("video.py"))
         video_module = importlib.util.module_from_spec(spec)
@@ -950,10 +1257,8 @@ def run_outer(plan, mode, control_stdin):
             for key, _mask in selector.select(timeout=0.2):
                 kind = key.data
                 if kind == "host_network":
-                    if network_exit is not None:
-                        os.close(network_exit)
-                        network_exit = None
-                    raise Refusal("Host network link/address event; forwarding stopped rather than accepting a stale deny snapshot")
+                    check_host_network()
+                    continue
                 chunk = os.read(key.fileobj.fileno(), 65536)
                 if not chunk:
                     selector.unregister(key.fileobj)
@@ -974,7 +1279,7 @@ def run_outer(plan, mode, control_stdin):
                     if kind == "output" and value.get("event") == "network_wait":
                         require(network is None, "Duplicate network startup event")
                         network, network_exit, receipt = setup_network(plan, value, root, deadline, addresses)
-                        require(not any(item.data == "host_network" for item, _ in selector.select(0)), "Host network changed during policy setup")
+                        check_host_network()
                         process.stdin.write(encoded({"command": "network_ready", "pid": value["pid"], "start_ticks": value["start_ticks"], "receipt": receipt}))
                         process.stdin.flush()
                         result["network"] = receipt

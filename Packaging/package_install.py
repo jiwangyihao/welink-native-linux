@@ -95,6 +95,35 @@ def installed_image(launcher, install, product):
     return image, parsed["revision"]
 
 
+def install_product_icon(home, image, product, apm, *, reuse=False):
+    # The two upstream app.png files are identical. The ICOs are not.
+    size = product["vendorIconSize"]
+    name = apm or product["packageName"]
+    target = home / ".local/share/icons/hicolor" / f"{size}x{size}" / "apps" / (name + ".png")
+    if target.is_symlink() or (target.exists() and (not target.is_file() or target.stat().st_uid != os.getuid())):
+        raise ValueError("Refusing to replace an unowned icon")
+    if reuse and target.is_file():
+        return
+    from PIL import Image
+
+    source = image / "resources/app/pedestal/resources/icon/app.ico"
+    if source.is_symlink() or not source.is_file() or seed.digest(source) != product["vendorIconSha256"]:
+        raise ValueError("Unexpected upstream icon for " + product["vendorProduct"])
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with Image.open(source, formats=["ICO"]) as icon:
+        if icon.size != (size, size):
+            raise ValueError("Unexpected upstream icon dimensions")
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as tmp:
+            try:
+                icon.save(tmp, format="PNG")
+                tmp.flush()
+                os.fchmod(tmp.fileno(), 0o644)
+                if not target.exists() or seed.digest(tmp.name) != seed.digest(target):
+                    os.replace(tmp.name, target)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
+
+
 def protected_sandbox(source, directory, expected, namespace_sandbox):
     if seed.digest(source) != expected:
         raise RuntimeError("软件包沙箱散列不匹配。")
@@ -149,6 +178,9 @@ def activate(home, profile, launcher, image, apm, previous, product):
                    "--home", str(home), "--profile", str(profile), "--preserve-defaults"]
         if apm:
             command += ["--apm-package", apm]
+        elif (ROOT == Path('/opt/apps') / product['packageName'] / 'files' and
+              not any(os.path.lexists(home / '.local/share/applications' / name) for name in product['desktopIds'])):
+            command.append('--system-entry')
         if previous:
             command += ["--previous-image", str(previous[0])]
             config_home = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
@@ -193,6 +225,7 @@ def setup(args):
     target_version = int(manifest["version"].split(".")[1])
     if previous and previous[1] >= target_version:
         status("保留当前或更新的原生镜像，不降级、不覆盖资料")
+        install_product_icon(home, previous[0], product, apm, reuse=True)
         return launcher
     install.mkdir(parents=True, mode=0o700, exist_ok=True)
     if install.resolve() != install or install.stat().st_uid != os.getuid():
@@ -226,6 +259,7 @@ def setup(args):
             finally:
                 if stage.exists():
                     shutil.rmtree(stage)
+        install_product_icon(home, image, product, apm)
         activate(home, profile, launcher, image, apm, previous, product)
         status("原生镜像与桌面入口安装完成；默认关联和账号资料保留")
         return launcher
@@ -238,6 +272,7 @@ def gui_setup(args):
     home, install, profile, launcher, apm = context(product)
     previous = installed_image(launcher, install, product)
     if previous and previous[1] >= int(manifest["version"].split(".")[1]):
+        install_product_icon(home, previous[0], product, apm, reuse=True)
         return launcher
     image = install / (product["stateName"] + "-" + manifest["version"]) / "image"
     if not image.exists() and not args.accept_vendor_terms:

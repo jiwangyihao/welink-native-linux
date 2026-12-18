@@ -200,6 +200,8 @@ static const struct pw_proxy_events owned_events = {
 };
 static bool make_adapter(struct data *d, struct owned *o, bool source) {
     o->d = d; o->id = NONE;
+    /* Apply the complete layout before registry publication. Optional adapter
+     * auto-configuration can leave a raw interleaved port on older runtimes. */
     struct pw_properties *p = pw_properties_new(
         PW_KEY_FACTORY_NAME, "support.null-audio-sink",
         PW_KEY_NODE_NAME, source ? TX : RX,
@@ -208,7 +210,9 @@ static bool make_adapter(struct data *d, struct owned *o, bool source) {
         PW_KEY_OBJECT_LINGER, "false", "audio.rate", "48000", "audio.channels", "2",
         "audio.position", "[ FL FR ]", "node.group", "tier0.synthetic",
         "monitor.passthrough", source ? "true" : "false",
-        "adapter.auto-port-config", "{ mode = dsp monitor = true position = preserve }", NULL);
+        "node.param.PortConfig", "{ direction = Input mode = dsp monitor = true control = false "
+        "format = { mediaType = audio mediaSubtype = raw format = F32P rate = 48000 "
+        "channels = 2 position = [ FL FR ] } }", NULL);
     if (!p) return false;
     o->proxy = pw_core_create_object(d->core, "adapter", PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, &p->dict, 0);
     pw_properties_free(p);

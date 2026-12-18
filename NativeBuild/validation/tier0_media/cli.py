@@ -5,11 +5,12 @@ Private configuration (0600 JSON) has exactly the keys printed by config-schema.
 No paths, UID, original-image hashes or loopback device are selected by default.
 prepare makes a new 12-second mono WAV and labeled 640x360/15fps MP4. It never
 opens a camera or audio server. renderer/probe/run create only owned finite
-processes. run requires fresh renderer + exact private-graph approval and stdin
-JSONL controls: {"command":"record","seconds":5}, {"command":"stop"}. EOF
-fails closed. A stop before a complete exact-monitor capture is not success.
-Each plan is single-use. Every proof/run starts and stops its own video writer;
-no old producer, readiness or post-reboot approval can authorize account launch.
+processes. Persistent normal WeLink requires fresh exact private-graph approval;
+run observes the actual unchanged app and gates recording on its real UI/roles.
+Only non-persistent configurations use the separate empty-profile renderer proof.
+stdin controls are {"command":"record","seconds":5} and {"command":"stop"}.
+EOF fails closed; stopping without a complete capture is not media-run success.
+Each plan is single-use, with its own video writer and boot/source-bound evidence.
 """
 import argparse
 import re
@@ -98,8 +99,31 @@ def build(args):
     print(json.dumps({"build_dir": str(out), "build_sha256": policy.object_hash(receipt), "tests_run": False}, sort_keys=True))
 
 
+def apm_runtime(args):
+    value = module("apm").snapshot(args.package_root, args.tools_root, os.getuid(), policy)
+    policy.exclusive(args.out, value)
+    print(json.dumps({"runtime": str(args.out), "sha256": policy.object_hash(value), "package": value["package"],
+                      "build": value["build"], "pipewire_version": value["pipewire_version"],
+                      "runtime_started": False, "peer_acceptance": False}, sort_keys=True))
+
+
+def persistent_runtime(args):
+    account = policy.pwd.getpwuid(os.getuid())
+    config = {"home": str(args.home), "image": str(args.image), "profile": str(args.profile),
+              "uid": os.getuid(), "user": account.pw_name}
+    policy.require(config["uid"] > 0, "Use the real desktop UID, not root")
+    value = policy.persistent_snapshot(config)
+    policy.exclusive(args.out, value)
+    print(json.dumps({"persistent": str(args.out), "build": value["build"], "sha256": policy.object_hash(value),
+                      "account_data_read": False, "runtime_started": False}, sort_keys=True))
+
+
 def config_schema():
     return {"schema": policy.SCHEMA, "required": sorted(policy.CONFIG_FIELDS),
+            "apm_schema": policy.APM_SCHEMA, "apm_required": sorted(policy.CONFIG_FIELDS | {"apm"}),
+            "persistent_schema": policy.PERSISTENT_SCHEMA, "persistent_required": sorted(policy.CONFIG_FIELDS | {"persistent"}),
+            "persistent": "Embed persistent-runtime metadata for the normal WeLink installation and original profile; real HOME is bound in place. Probe-only approval precedes actual app renderer verification, never a fixture window",
+            "apm": "Embed the exact apm-runtime descriptor; only genuine installed layers and isolated APM image/profile are accepted",
             "paths": sorted(policy.PATH_FIELDS), "pins": {**policy.PIN_PATHS, "network_helper": "configured absolute slirp4netns",
                 "ffmpeg": "configured absolute FFmpeg"}, "rules": {
                 "uid": "explicit non-root desktop UID", "hostname": "exact current hostname", "user": "desktop account name",
@@ -192,6 +216,8 @@ def prepare(args):
 def plan(args):
     session = policy.load_session(args.session)
     config = session["config"]
+    policy.require(not policy.is_persistent(config) or args.mode != "renderer",
+                   "Persistent WeLink never launches the empty renderer fixture; run observes the actual application")
     policy.require(args.out.parent == Path(config["artifact_parent"]), "Plan must be a direct private artifact child")
     seconds = args.seconds if args.seconds is not None else (180 if args.mode == "run" else 60)
     policy.require(60 <= seconds <= 1800 and 1 <= args.capture_seconds <= 30 and seconds >= args.capture_seconds + 45,
@@ -268,26 +294,37 @@ def approve(args):
     session = policy.load_session(args.session)
     policy.require(args.parent_verified == session["identity"]["run_id"], "Explicit parent inspection acknowledgement required")
     policy.require(args.out.parent == Path(session["config"]["artifact_parent"]), "Approval must be a direct private artifact child")
+    persistent = policy.is_persistent(session["config"])
+    policy.require(args.renderer_root is None if persistent else args.renderer_root is not None,
+                   "Persistent approval takes only --probe-root; actual app renderer evidence is mandatory before admission")
     evidence = {}
-    for label, root in (("renderer", args.renderer_root), ("probe", args.probe_root)):
+    roots = [("probe", args.probe_root)] if persistent else [("renderer", args.renderer_root), ("probe", args.probe_root)]
+    for label, root in roots:
         policy.require(root.parent == Path(session["config"]["artifact_parent"]), "Proof escaped artifact parent")
         for relative in ("launch-receipt.json", "guardian-receipt.json", "state/launcher-inside-receipt.json"):
             record = policy.load_json(root / relative)
             policy.verify_receipt_identity(record, session["identity"], session["expires_monotonic"])
             evidence[label + "/" + relative] = policy.digest(root / relative)
-    for key, path in (("renderer/evidence", args.renderer_root / "state/chromium-renderer-evidence.json"),
-                      ("renderer/surface", args.renderer_root / "state/chromium-renderer-surface.png"),
-                      ("probe/fixture-match", args.probe_root / "state/fixture-match.json")):
+    paths = [("probe/fixture-match", args.probe_root / "state/fixture-match.json")]
+    if not persistent:
+        paths += [("renderer/evidence", args.renderer_root / "state/chromium-renderer-evidence.json"),
+                  ("renderer/surface", args.renderer_root / "state/chromium-renderer-surface.png")]
+    for key, path in paths:
         evidence[key] = policy.digest(path)
     probe = policy.load_json(args.probe_root / "state/launcher-inside-receipt.json")
-    value = {"schema": "tier0-media-approval/v1", "identity": session["identity"],
+    launcher = module("launcher")
+    value = {"schema": "tier0-media-approval/v2" if persistent else "tier0-media-approval/v1", "identity": session["identity"],
              "expires_monotonic": session["expires_monotonic"], "parent_verified": True, "render_flags": policy.RENDER_FLAGS,
-             "renderer_root": str(args.renderer_root), "probe_root": str(args.probe_root), "evidence": evidence,
+             "graphics_environment": launcher.GRAPHICS_ENV,
+             "probe_root": str(args.probe_root), "evidence": evidence,
              "video": probe["boundary"]["video"], "peer_acceptance": False}
+    if persistent:
+        value["renderer_policy"] = "actual-persistent-application-before-recording"
+    else:
+        value["renderer_root"] = str(args.renderer_root)
     # Validate the exact same admission predicate before publishing this approval.
     temporary = args.out.with_name(args.out.name + ".candidate-" + secrets.token_hex(6))
     policy.exclusive(temporary, value)
-    launcher = module("launcher")
     proof_plan = {"config": session["config"], "identity": session["identity"], "expires_monotonic": session["expires_monotonic"],
                   "sha256": {"fixture": session["fixtures"]["audio"]["sha256"], "verifier_source": policy.digest(SOURCE / "exact_rx_verifier.c")},
                   "sandbox_approval": str(temporary)}
@@ -367,6 +404,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("config-schema", help="Print the required private configuration contract")
+    apm = sub.add_parser("apm-runtime", help="Pin installed APM layers and an additive private runtime overlay; never launch")
+    apm.add_argument("--package-root", required=True, type=Path)
+    apm.add_argument("--tools-root", required=True, type=Path)
+    apm.add_argument("--out", required=True, type=Path)
+    persistent = sub.add_parser("persistent-runtime", help="Read normal installed WeLink/profile ownership metadata; never create a profile or launch")
+    persistent.add_argument("--home", required=True, type=Path)
+    persistent.add_argument("--image", required=True, type=Path)
+    persistent.add_argument("--profile", required=True, type=Path)
+    persistent.add_argument("--out", required=True, type=Path)
     deps = sub.add_parser("dependencies", help="Inspect paths only; never install/download")
     deps.add_argument("--cc", default="cc")
     deps.add_argument("--pkg-config", default="pkg-config")
@@ -401,7 +447,7 @@ def main():
             action.add_argument("--control-stdin", action="store_true", required=True)
     approval = sub.add_parser("approve")
     approval.add_argument("--session", type=Path, required=True)
-    approval.add_argument("--renderer-root", type=Path, required=True)
+    approval.add_argument("--renderer-root", type=Path)
     approval.add_argument("--probe-root", type=Path, required=True)
     approval.add_argument("--out", type=Path, required=True)
     approval.add_argument("--parent-verified", required=True)
@@ -417,6 +463,10 @@ def main():
         return module("self_test").main()
     elif args.command in ("validate", "renderer", "probe", "run"):
         return execute(args)
+    elif args.command == "apm-runtime":
+        apm_runtime(args)
+    elif args.command == "persistent-runtime":
+        persistent_runtime(args)
     else:
         globals()[args.command](args)
     return 0

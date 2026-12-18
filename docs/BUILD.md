@@ -58,6 +58,15 @@ For ordinary WeLink, pass `--product welink` to both builders and give the APM
 builder `io.github.jiwangyihao.welink.native_46.0-1_amd64.deb` for the `r46.0`
 release. Its launcher is `welink-native-standard`; HIT retains `welink-native`.
 
+These are system-package commands; a user-local launcher can have a different
+basename. Resolve the actual launcher and `.native-product.json` before choosing
+an image or account directory. Normal HIT data belongs under
+`~/.local/share/hit-welink-native/profile`; normal WeLink data belongs under
+`~/.local/share/welink-native/profile`. A user's daily HIT APP is not a daily
+WeLink installation and is not collateral for an ordinary-WeLink test. Do not
+stop, activate, migrate, or modify HIT while upgrading the separate WeLink target;
+preserve HIT's launchers and existing protocol defaults as well.
+
 The public seed contains first-party/open-source binaries and minimal adaptation
 recipes. Unchanged proprietary files and provider/model input bytes are references
 to hash-pinned lawful upstream inputs, never literal public payloads. New/changed
@@ -75,6 +84,14 @@ Chromium isolation of the client. Verify each relevant window's actual preferenc
 process identity and kernel sandbox state rather than inferring them from startup flags.
 APM has its own launcher, profile and release directory and must remain inside the
 container for warm activation, URLs, autostart and update/restart.
+
+For real-account acceptance, prefer an in-place normal WeLink upgrade using the
+real HOME and its existing persistent WeLink directory. Moving to a new APM
+profile does not establish that the normal installation has lost authentication.
+Do not substitute a blank HOME/profile or ask for repeated login to work around
+a runtime issue. Reuse only the same product's directory in place; a verified
+upstream-asset cache may be shared, but HIT, Wine, or other profiles' account data
+must not be copied into it.
 
 Before extracting converter output, the APM builder translates kernel `0:0`
 whiteouts into empty OCI `.wh.*` files, retaining file deletions and opaque
@@ -391,6 +408,25 @@ The separate first-convolution numerical oracle requires `--sdk-root /absolute/p
 finite, synthetic-only Linux acceptance runtime. It is not an installed app
 launcher, a device provisioner, or a substitute for real two-peer acceptance.
 No command grants authentication or media permissions automatically.
+
+The empty-profile renderer plan below is a development proof, not a user account
+acceptance window. When validating an existing login, use the normal persistent
+installation, real HOME, and original product-owned profile while isolating the
+synthetic media routes. Do not create an empty substitute or a separate proof
+window merely to satisfy an account-workflow prerequisite. Inspect the actual
+application and report each renderer's real privilege rather than inventing a
+sandboxed SSO view in an already-authenticated session. Only report authentication
+as required after the normal persistent application itself shows that it is needed;
+the presence of cookies alone does not prove that a session is valid.
+
+For the persistent workflow, generate ownership metadata with `persistent-runtime`
+using explicit `--home`, `--image`, `--profile`, and `--out` paths. Select the
+`persistent_schema` reported by `config-schema` and embed that descriptor under
+`persistent`. After `prepare`, create and execute only the synthetic `--mode probe`
+plan, then `approve` with its `--probe-root` and `--parent-verified` run identity;
+do not supply `--renderer-root`. The subsequent `--mode run` plan observes the
+actual persistent application before enabling record controls. Admission of the
+owned application PID to synthetic routes is not proof of login or reception.
 
 The build and offline checks do not need a client bridge or media devices:
 

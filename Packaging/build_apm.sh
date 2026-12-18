@@ -126,8 +126,8 @@ if old_desktop.is_symlink() or not old_desktop.is_file():
     raise SystemExit('Missing canonical Spark desktop entry')
 text = old_desktop.read_text()
 replacements = {
-    'Name': 'WeLink (HIT Native / APM)' if product == 'hit' else 'WeLink (Native / APM)',
-    'Name[zh_CN]': '哈工大 WeLink（原生 APM 版）' if product == 'hit' else 'WeLink（原生 APM 版）',
+    'Name': seed.PRODUCTS[product]['vendorProduct'],
+    'Name[zh_CN]': seed.PRODUCTS[product]['vendorProduct'],
     'Exec': '/opt/apps/' + native_package + '/files/bin/launch %u',
     'TryExec': '/opt/apps/' + native_package + '/files/bin/launch',
     'Icon': package,
@@ -142,13 +142,10 @@ old_desktop.unlink()
 public_entry = root / 'usr/share/applications' / (native_package + '.desktop')
 public_entry.unlink()
 (public_entry.parent / (package + '.desktop')).write_text(text)
-old_icon = app / 'entries/icons/hicolor/scalable/apps' / (native_package + '.svg')
-icon = old_icon.read_bytes()
-old_icon.unlink()
-(old_icon.parent / (package + '.svg')).write_bytes(icon)
-public_icon = root / 'usr/share/icons/hicolor/scalable/apps' / (native_package + '.svg')
-public_icon.unlink()
-(public_icon.parent / (package + '.svg')).write_bytes(icon)
+# Product icons are materialized only from the user's verified image. Do not
+# convert a pre-migration DEB containing the old generic speech bubble.
+if (app / 'entries/icons/hicolor/scalable/apps' / (native_package + '.svg')).exists():
+    raise SystemExit('Rebuild the native DEB with the current desktop integration')
 command = 'welink-native' if product == 'hit' else 'welink-native-standard'
 for old, new in ((command, command + '-apm'), (command + '-setup', command + '-apm-setup')):
     link = root / 'usr/bin' / old
@@ -213,15 +210,17 @@ if list((layer / 'entries/applications').glob(native_package + '.desktop')):
 host_launcher = '/var/lib/apm/apm/files/ace-env/var/lib/apm/' + package + '/files/launch'
 shutil.copyfile(original / app_path / 'bin/launch', layer / 'files/launch')
 (layer / 'files/launch').chmod(0o755)
-entry.write_text('\n'.join('Exec=/bin/bash -- ' + host_launcher + ' %u' if line.startswith('Exec=') else line
-                          for line in lines) + '\nTryExec=' + host_launcher + '\n')
+source_lines = (original / 'usr/share/applications' / (package + '.desktop')).read_text().splitlines()
+names = [line for line in source_lines if line.startswith(('Name=', 'Name[zh_CN]='))]
+lines = [line for line in lines if not line.startswith(('Name=', 'Name[', 'TryExec=', 'Exec='))]
+lines.extend([*names, 'Exec=/bin/bash -- ' + host_launcher + ' %u', 'TryExec=' + host_launcher])
+entry.write_text('\n'.join(lines) + '\n')
 for relative in (Path('usr/share/applications') / (package + '.desktop'),
                  Path('opt/apps') / native_package / 'entries/applications' / (package + '.desktop')):
     internal = core / relative
     if internal.is_symlink() or not internal.is_file():
         raise SystemExit('Missing converted internal APM desktop entry')
-    internal.write_text('\n'.join('Exec=/' + str(app_path / 'bin/launch') + ' %u' if line.startswith('Exec=') else line
-                                 for line in internal.read_text().splitlines()) + '\n')
+    internal.write_text('\n'.join(source_lines) + '\n')
 # Check payload bytes against the prepared source, and restore its file modes:
 # upstream converter blanket-chmods everything to 0755. APM chrome-sandbox is
 # deliberately non-setuid; Chromium uses its nested namespace/seccomp backend.

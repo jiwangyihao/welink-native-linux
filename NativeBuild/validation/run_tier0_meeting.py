@@ -8,9 +8,11 @@ Entry points (private JSON config supplies identities, paths, exact devices and 
   update --ledger DIR --client CLIENT --observation NEW_OBSERVATION.json
   pending --ledger DIR --client CLIENT --offline --reason REASON --retry-after 900
   request --ledger DIR --client CLIENT --collector cdp --cdp http://127.0.0.1:PORT \
-          --target-id EXACT_TARGET --out NEW_REQUEST.json
+          --target-id EXACT_TARGET [--electron-web-contents-id ID: Linux Electron inspector] --out NEW_REQUEST.json
   request --ledger DIR --client CLIENT --collector windows-native --hwnd HWND --out NEW_REQUEST.json
   collect --request REQUEST.json --out NEW_BUNDLE_DIR
+  attach-native-audio --bundle BUNDLE (--lease LEASE | --receiver-receipt RECEIVER.json) --out NEW_BUNDLE_DIR
+  sdk-filetime --observation OBSERVATION.json --out NEW_FILETIME.json
   ingest --ledger DIR --bundle COLLECTED_BUNDLE_DIR
   status --ledger DIR
 
@@ -27,7 +29,8 @@ from contextlib import contextmanager
 import datetime
 import json
 import os
-from pathlib import Path
+import re
+from pathlib import Path, PureWindowsPath
 import shutil
 import socket
 import subprocess
@@ -98,6 +101,22 @@ def validate_config(config):
                                and isinstance(entry.get("sha256"), str) and len(entry["sha256"]) == 64,
                                "Each pinned file requires an absolute path and SHA256")
         verify.require(isinstance(spec.get("tools"), dict) and spec["tools"].get("python"), "Explicit existing Python required")
+        if client == "windows":
+            backend = spec.get("native_audio_backend")
+            verify.require(backend in (None, verify.RECEIVER_BACKEND),
+                           "Unknown Windows native audio backend: " + str(backend))
+            if backend == verify.RECEIVER_BACKEND:
+                verify.require(isinstance(spec.get("receiver_run_id"), str) and spec["receiver_run_id"],
+                               "V2 receiver backend requires its exact run string")
+                for role in ("receiver_source", "receiver_wrapper", "receiver_invoke"):
+                    pin = spec.get("tools", {}).get(role)
+                    verify.require(isinstance(pin, dict) and pin.get("path")
+                                   and absolute_path(pin["path"], "windows")
+                                   and isinstance(pin.get("sha256"), str) and len(pin["sha256"]) == 64,
+                                   "V2 receiver backend requires a pinned absolute helper: " + role)
+                verify.require(isinstance(spec.get("native_audio_endpoints"), dict)
+                               and spec["native_audio_endpoints"].get("capture"),
+                               "V2 receiver backend requires its exact authorized endpoint")
     return config
 
 
@@ -142,6 +161,26 @@ def process_identity(pid):
         raise ValueError("Only the actual Linux and Windows observation paths are implemented")
     value["executable_sha256"] = verify.file_hash(value["executable"])
     return value
+
+
+def sdk_filetime(observation_path):
+    """Convert an actual observed Windows app start_id into the receiver's pinned FILETIME."""
+    observation = verify.load_json(observation_path)
+    verify.identity_key(observation)
+    process = observation["process"]
+    verify.require(type(process.get("pid")) is int and process["pid"] > 0
+                   and isinstance(process.get("start_id"), str), "Observed process identity is incomplete")
+    match = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.(\d{7})Z", process["start_id"])
+    verify.require(match is not None, "Windows observation start_id must be the actual sub-millisecond UTC form")
+    year, month, day, hour, minute, second, fraction = (int(value) for value in match.groups())
+    try:
+        moment = datetime.datetime(year, month, day, hour, minute, second, tzinfo=datetime.timezone.utc)
+    except ValueError as error:
+        raise ValueError("Observed Windows start_id is not a real UTC date") from error
+    delta = moment - datetime.datetime(1601, 1, 1, tzinfo=datetime.timezone.utc)
+    ticks = ((delta.days * 86400 + delta.seconds) * 10_000_000) + delta.microseconds * 10 + fraction
+    return {"sdk_pid": process["pid"], "sdk_creation_file_time_utc": ticks, "run_id": observation.get("run_id"),
+            "note": "Exact conversion of the observed process start; no live process is touched"}
 
 
 def boot_identity():
@@ -280,12 +319,38 @@ def commands(config, client, workspace, config_path):
         video = tools.get("video_helper")
         verify.require(audio and video and spec.get("helper_run_id") and spec.get("expected_user_digest")
                        and type(spec.get("expected_session")) is int, "Explicit bounded Windows helper paths and interactive identity required")
-        for helper in (audio, video):
+        receiver = {}
+        if spec.get("native_audio_backend") == verify.RECEIVER_BACKEND:
+            receiver = {role: tools[role] for role in ("receiver_source", "receiver_wrapper", "receiver_invoke")}
+        for helper in (audio, video, *receiver.values()):
             verify.require(helper.get("path") and helper.get("sha256"), "Pin each existing Windows helper")
             add("check-existing-helper-hash", [tools["python"], "-c",
                 "import hashlib,pathlib,sys; actual=hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest(); "
                 "sys.exit(0 if actual==sys.argv[2] else 'Pinned helper changed')", helper["path"], helper["sha256"]])
         for kind, helper, seconds in (("play", audio, 12), ("capture", audio, 5), ("video", video, 30)):
+            if kind == "capture" and receiver:
+                endpoint = spec.get("native_audio_endpoints", {}).get("capture")
+                receipt_name = "ps-steam-rx-" + uuid.uuid4().hex
+                add("windows-capture", [tools.get("powershell", "powershell.exe"), "-NoProfile", "-NonInteractive", "-File",
+                    receiver["receiver_invoke"]["path"], "-Receipt", receipt_name,
+                    "-SdkPid", "SDK_PID_FROM_FRESH_OBSERVE", "-SdkCreationFileTimeUtc", "SDK_FILETIME_FROM_FRESH_OBSERVE",
+                    "-EndpointId", endpoint, "-SourceSha256", receiver["receiver_source"]["sha256"],
+                    "-WrapperSha256", receiver["receiver_wrapper"]["sha256"], "-Arm", spec["receiver_run_id"],
+                    "-Seconds", 10],
+                    receiver_receipt=receipt_name, endpoint_id=endpoint,
+                    invoke_sha256=receiver["receiver_invoke"]["sha256"],
+                    source_sha256=receiver["receiver_source"]["sha256"],
+                    wrapper_sha256=receiver["receiver_wrapper"]["sha256"],
+                    required_outer_limit_seconds=45,
+                    prerequisite="Substitute the exact observed app PID and its converted start_id (observe then sdk-filetime); a guessed PID is refused",
+                    execution_context="Parent-owned exact interactive user/session; bounded fixed Steam render-endpoint loopback; no service-session fallback or elevation",
+                    peer_acceptance=False)
+                add("attach-native-audio", [tools["python"], str(Path(__file__).resolve()), "attach-native-audio",
+                    "--bundle", "ACTUAL_COMPLETED_NATIVE_BUNDLE",
+                    "--receiver-receipt", str(PureWindowsPath(receiver["receiver_wrapper"]["path"]).parent / (receipt_name + ".json")),
+                    "--out", "NEW_AUDIO_BUNDLE_DIR"],
+                    prerequisite="Attach only after the native bundle exists and this exact receiver receipt completed")
+                continue
             lease = ("live-" if kind == "video" else "native-") + uuid.uuid4().hex
             flags = ["--arm", spec["helper_run_id"], "--lease", lease, "--expected-user-digest", spec["expected_user_digest"],
                      "--expected-session", spec["expected_session"]]
@@ -330,6 +395,11 @@ def make_request(ledger, client, args):
     if args.collector == "cdp":
         verify.require(args.cdp and args.target_id, "Explicit existing CDP origin and exact target ID required")
         request.update(cdp=args.cdp, target_id=args.target_id)
+        if args.electron_web_contents_id is not None:
+            verify.require(client == "linux", "The Electron inspector transport is the Linux read-only CDP mode")
+            verify.require(type(args.electron_web_contents_id) is int and args.electron_web_contents_id > 0,
+                           "Explicit positive Electron webContents ID required")
+            request["electron_web_contents_id"] = args.electron_web_contents_id
     else:
         verify.require(client == "windows" and args.hwnd and args.hwnd > 0, "Native Windows collection requires an explicit HWND")
         request["hwnd"] = args.hwnd
@@ -581,7 +651,41 @@ def collect_helper(config, client, pid, kind, lease, root):
 
 
 
-def attach_audio(bundle, lease, root):
+def receiver_capture_files(receipt_path, worker):
+    """Bind the V2 receiver receipt to its own actual artifacts, never a sibling run's."""
+    receipt_path = Path(receipt_path).resolve(strict=True)
+    verify.require(receipt_path.name.startswith("ps-steam-rx-") and receipt_path.suffix == ".json",
+                   "V2 receiver receipt must use its pinned stem naming")
+    stem = receipt_path.stem
+    suffix = stem[len("ps-steam-rx-"):]
+    verify.require(len(stem) == len("ps-steam-rx-") + 32
+                   and all(character in "0123456789abcdef" for character in suffix),
+                   "V2 receiver receipt stem is not its pinned 32-hex form")
+    media = worker.get("media", {})
+    directory = PureWindowsPath(str(receipt_path.parent))
+    for field, extension in (("wavPath", ".wav"), ("stopPath", ".stop")):
+        declared = PureWindowsPath(str(media.get(field, "")))
+        verify.require(declared.name == stem + extension and declared.parent == directory,
+                       "V2 receiver " + field + " is not this receipt's own artifact")
+    wav = receipt_path.parent / (stem + ".wav")
+    stop = receipt_path.parent / (stem + ".stop")
+    outer = receipt_path.parent / (stem + ".outer.json")
+    for path in (wav, stop, outer):
+        verify.require(path.is_file() and not path.is_symlink(), "V2 receiver artifact is missing: " + path.name)
+    verify.require(verify.file_hash(wav) == media.get("wavSha256")
+                   and wav.stat().st_size == media.get("wavBytes"), "V2 receiver WAV hash/size mismatch")
+    return receipt_path, outer, wav, stop
+
+
+def attach_audio(bundle, root, lease=None, receiver_receipt=None):
+    verify.require((lease is None) != (receiver_receipt is None),
+                   "Provide exactly one of --lease or --receiver-receipt")
+    if receiver_receipt is not None:
+        return attach_receiver_audio(bundle, receiver_receipt, root)
+    return attach_audio_legacy(bundle, lease, root)
+
+
+def attach_audio_legacy(bundle, lease, root):
     receipt, source = verify.read_bundle(bundle)
     verify.require(receipt.get("kind") == "windows-native" and receipt.get("collector_completed") is True, "Attach audio only to an actual completed native capture")
     request = verify.load_json(source / "request.json")
@@ -593,6 +697,8 @@ def attach_audio(bundle, lease, root):
     supervisor, worker, paths = helper_files(lease, "audio")
     verify.require(supervisor.get("operation") == "capture" and worker.get("capture_path"), "An actual native capture is required, not playback readiness")
     spec = config["clients"][receiver]
+    verify.require(spec.get("native_audio_backend") is None,
+                   "Legacy lease attach requires the legacy backend; use --receiver-receipt for the configured receiver")
     verify.require(supervisor.get("run") == spec.get("helper_run_id") and worker.get("run") == spec.get("helper_run_id"),
                    "Native capture belongs to another helper run")
     verify.require(worker.get("explicit_endpoint") == spec.get("native_audio_endpoints", {}).get("capture"),
@@ -619,6 +725,56 @@ def attach_audio(bundle, lease, root):
         if path == capture: continue
         shutil.copyfile(path, destination / ("audio-" + path.name))
     match = {"schema": "tier0-audio-match/v1", "run_id": receipt["run_id"], "sender": sender, "receiver": receiver,
+             "capture_path": "received.wav", "capture_sha256": verify.file_hash(capture),
+             "reference_sha256": remote_reference["sha256"], "local_reference_sha256": local_reference["sha256"],
+             "capture_started_at": started, "capture_ended_at": ended, **measured,
+             "algorithm": "maximum absolute normalized one-second PCM correlation; remote >=0.70, local <0.35",
+             "peer_acceptance": False}
+    new_json(destination / "audio-match.json", match)
+    return seal_copy(receipt, destination)
+
+
+def attach_receiver_audio(bundle, receipt_path, root):
+    receipt, source = verify.read_bundle(bundle)
+    verify.require(receipt.get("kind") == "windows-native" and receipt.get("collector_completed") is True,
+                   "Attach audio only to an actual completed native capture")
+    request = verify.load_json(source / "request.json")
+    config = request["config"]
+    receiver = receipt["client"]
+    sender = next(key for key in config["clients"] if key != receiver)
+    spec = config["clients"][receiver]
+    verify.require(spec.get("native_audio_backend") == verify.RECEIVER_BACKEND,
+                   "Receiver-receipt attach requires the configured " + verify.RECEIVER_BACKEND + " backend")
+    current = observe(config, receiver, receipt["identity"]["process"]["pid"])
+    verify.require(verify.same_identity(current, receipt["identity"]), "Native/audio boot/run/build/source/device changed")
+    worker = verify.load_json(receipt_path)
+    receipt_path, outer_path, capture, stop_path = receiver_capture_files(receipt_path, worker)
+    outer = verify.load_json(outer_path)
+    facts = verify.validate_receiver_receipt_v2(worker, outer, spec)
+    process = receipt["identity"]["process"]
+    verify.require(facts["sdk"]["pid"] == process["pid"] and facts["sdk"]["creation_utc"] == process["start_id"],
+                   "V2 receiver capture SDK process is not the observed native app")
+    started, ended = facts["started_at"], facts["ended_at"]
+    frames = verify.load_json(source / "native.json")["frames"]
+    verify.require(len(frames) == 2 and frames[0]["at"] <= started < ended <= frames[-1]["at"],
+                   "V2 receiver audio is outside the actual first/last window observations; collect only after the first frame exists")
+    remote_reference = config["clients"][sender]["sources"]["audio"]
+    local_reference = config["clients"][receiver]["sources"]["audio"]
+    # A transferred, pinned remote fixture path is required on the receiver; its
+    # bytes must be identical to the sender's actual synthetic source.
+    reference_path = config["clients"][receiver].get("peer_audio_reference")
+    verify.require(reference_path and verify.file_hash(reference_path) == remote_reference["sha256"], "Exact remote fixture reference must be transferred to the receiver")
+    verify.require(verify.file_hash(local_reference["path"]) == local_reference["sha256"], "Local source changed")
+    measured = verify.audio_match(reference_path, local_reference["path"], capture)
+    receipt, destination = copy_bundle(bundle, root)
+    shutil.copyfile(capture, destination / "received.wav")
+    shutil.copyfile(reference_path, destination / "remote-reference.wav")
+    shutil.copyfile(local_reference["path"], destination / "local-reference.wav")
+    shutil.copyfile(receipt_path, destination / "audio-receiver-result.json")
+    shutil.copyfile(outer_path, destination / "audio-receiver-outer.json")
+    shutil.copyfile(stop_path, destination / "audio-receiver-stop")
+    match = {"schema": "tier0-audio-match/v1", "backend": verify.RECEIVER_BACKEND, "run_id": receipt["run_id"],
+             "sender": sender, "receiver": receiver,
              "capture_path": "received.wav", "capture_sha256": verify.file_hash(capture),
              "reference_sha256": remote_reference["sha256"], "local_reference_sha256": local_reference["sha256"],
              "capture_started_at": started, "capture_ended_at": ended, **measured,
@@ -759,11 +915,17 @@ def config_contract():
                 "audio_helper": "Windows: {path,sha256} for existing native_audio.py",
                 "media_plan": "Linux: exact fresh isolated run plan path; collect retains graph/event evidence before and after receiver observations",
                 "video_helper": "Windows: {path,sha256} for existing Unity live_unity.py",
-                "audio_broker": "Optional Windows: {path,sha256} for parent-owned interactive TaskScheduler broker"},
+                "audio_broker": "Optional Windows: {path,sha256} for parent-owned interactive TaskScheduler broker",
+                "receiver_source": "V2 Windows: {path,sha256} pin for the audited ps-steam-rx.cs",
+                "receiver_wrapper": "V2 Windows: {path,sha256} pin for the audited ps-steam-rx.ps1",
+                "receiver_invoke": "V2 Windows: {path,sha256} pin for the audited invoke-steam-rx.ps1"},
             "helper_run_id": "Windows: exact existing helpers' --arm run string",
             "expected_user_digest": "Windows: existing helper's actual interactive-user digest",
             "expected_session": "Windows: actual integer interactive session",
-            "native_audio_endpoints": {"play": "Windows explicit authorized Senary endpoint ID", "capture": "Windows explicit authorized Senary endpoint ID"},
+            "native_audio_endpoints": {"play": "Windows explicit authorized Senary endpoint ID",
+                "capture": "Windows explicit authorized endpoint ID; the V2 receiver backend uses the approved fixed Steam render endpoint"},
+            "native_audio_backend": "Optional Windows: 'fixed-steam-wasapi-loopback/v2' selects the approved receiver instead of the legacy capture lease; omit for legacy",
+            "receiver_run_id": "V2 Windows: exact receiver run string recorded in its receipt",
             "peer_audio_reference": "Windows: transferred Linux WAV path, verified against Linux source SHA256"},
         "source_handoff": "prepare generates fresh fixtures. bind-media-session produces a new config; reconfigure preserves old ledger evidence but invalidates only changed client bindings. Observe after binding.",
         "native_review": {"schema": "tier0-native-review/v1", "reviewer": "Actual human reviewer", "reviewed_at": "Unix seconds after collection",
@@ -776,7 +938,7 @@ def config_contract():
                 "evidence": ["window-0.bmp", "window-1.bmp"]},
             "transmit": "audio/video -> {selected_device, source_sha256, actual_app_selection_observed:true, evidence:[actual retained artifact names]}",
             "receive": "audio/video -> {sender:linux, receiver:windows, peer_participant_id, source_sha256}; video also {remote_tile:true, source_marker, roi:[x,y,w,h], evidence:[window-0.bmp,window-1.bmp]}; audio also {actual_remote_playout_observed:true}. This is a human assertion bound to real captures, not an automated success writer."},
-        "native_audio": "Start the separate parent-owned finite helper capture inside the native observation interval. attach-native-audio remeasures received PCM against remote and local controls; review-native makes a new bundle without rewriting original artifacts.",
+        "native_audio": "Start the separate parent-owned finite capture inside the native observation interval: the legacy lease helper, or the approved fixed-steam-wasapi-loopback/v2 receiver via attach-native-audio --receiver-receipt. attach remeasures received PCM against remote and local controls; review-native makes a new bundle without rewriting original artifacts.",
         "limitations": "Opaque native UI may not expose RTC actor identity. Missing attribution, undecodable/mixed tracks, absent receiver energy/frames or inaccessible CDP remain explicit pending evidence; no producer/local proof is promoted."
     }
 
@@ -816,6 +978,7 @@ def main():
     request.add_argument("--ledger", type=Path, required=True); request.add_argument("--client", choices=("linux", "windows"), required=True)
     request.add_argument("--collector", choices=("cdp", "windows-native"), required=True)
     request.add_argument("--cdp"); request.add_argument("--target-id"); request.add_argument("--hwnd", type=int)
+    request.add_argument("--electron-web-contents-id", type=int, help="Linux only: read-only collection through the already-running Electron main inspector")
     request.add_argument("--seconds", type=int, choices=range(1, 31), default=5); request.add_argument("--out", type=Path, required=True)
     collection = sub.add_parser("collect")
     collection.add_argument("--request", type=Path, required=True); collection.add_argument("--out", type=Path, required=True)
@@ -826,8 +989,11 @@ def main():
     inspection = sub.add_parser("retain-windows-inspection", help="Retain the actual no-Start WASAPI inspector; never execute capture")
     inspection.add_argument("--config", type=Path, required=True); inspection.add_argument("--receipt", type=Path, required=True)
     inspection.add_argument("--out", type=Path, required=True)
+    filetime = sub.add_parser("sdk-filetime", help="Convert an actual observed Windows app start_id into the receiver's pinned FILETIME")
+    filetime.add_argument("--observation", type=Path, required=True); filetime.add_argument("--out", type=Path, required=True)
     audio = sub.add_parser("attach-native-audio")
-    audio.add_argument("--bundle", type=Path, required=True); audio.add_argument("--lease", type=Path, required=True); audio.add_argument("--out", type=Path, required=True)
+    audio.add_argument("--bundle", type=Path, required=True); audio.add_argument("--lease", type=Path); audio.add_argument("--receiver-receipt", type=Path)
+    audio.add_argument("--out", type=Path, required=True)
     review = sub.add_parser("review-native")
     review.add_argument("--bundle", type=Path, required=True); review.add_argument("--review", type=Path, required=True); review.add_argument("--out", type=Path, required=True)
     retain = sub.add_parser("retain-linux")
@@ -886,8 +1052,10 @@ def main():
         result = collect_helper(config_from(args.config), args.client, args.pid, args.kind, args.lease, args.out)
     elif command == "retain-windows-inspection":
         result = retain_windows_inspection(config_from(args.config), args.receipt, args.out)
+    elif command == "sdk-filetime":
+        result = sdk_filetime(args.observation); new_json(args.out, result)
     elif command == "attach-native-audio":
-        result = attach_audio(args.bundle, args.lease, args.out)
+        result = attach_audio(args.bundle, args.out, lease=args.lease, receiver_receipt=args.receiver_receipt)
     elif command == "review-native":
         receipt, original = verify.read_bundle(args.bundle)
         verify.require(receipt["kind"] == "windows-native", "Native review only applies to actual native capture")

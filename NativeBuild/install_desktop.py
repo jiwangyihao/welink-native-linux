@@ -207,14 +207,15 @@ def launcher_text(image, profile, direct_launch=False, apm_package=None, product
 
 def desktop_text(image, launcher, apm_package=None, product=None):
     product = product or image_identity(image)["product"]
-    icon = image / "resources/app/pedestal/resources/icon/app.png"
+    # Both products ship the same WeLink app.png; only the ICO is product-specific.
+    icon = image / "resources/app/pedestal/resources/icon/app.ico"
     # GIO validates Exec's argv[0] before expanding percent field codes. Keep the
     # executable fixed; a launcher path containing '%' belongs in an argument.
     # There is no shell command string: bash receives the script and URI directly.
     return "\n".join((
         "[Desktop Entry]", "Type=Application", "Version=1.0",
-        "Name=WeLink (" + ("HIT Native" if product["id"] == "hit" else "Native") + (" / APM)" if apm_package else ")"),
-        "Name[zh_CN]=" + ("哈工大 " if product["id"] == "hit" else "") + "WeLink（" + ("原生 APM 版）" if apm_package else "原生版）"),
+        "Name=" + product["vendorProduct"],
+        "Name[zh_CN]=" + product["vendorProduct"],
         "Exec=/bin/bash -- " + exec_argument(str(launcher)) + " %u",
         "TryExec=" + desktop_value(str(launcher)),
         "Icon=" + desktop_value(str(icon)), "Terminal=false",
@@ -245,7 +246,8 @@ def replace_file(filename, content, mode):
 
 
 def install(image, home, profile=None, direct_launch=False, preserve_defaults=False, desktop_id=None,
-            previous_image=None, autostart_file=None, plan_only=False, apm_package=None, product=None):
+            previous_image=None, autostart_file=None, plan_only=False, apm_package=None, product=None,
+            system_entry=False):
     image = image.absolute()
     home = home.absolute()
     catalog = product_catalog(image)
@@ -281,8 +283,8 @@ def install(image, home, profile=None, direct_launch=False, preserve_defaults=Fa
     for required in (image / "electron", image / "launch-welink"):
         if not required.is_file() or not os.access(required, os.X_OK):
             raise ValueError("Missing executable in installed image: " + str(required))
-    if not (image / "resources/app/pedestal/resources/icon/app.png").is_file():
-        raise ValueError("Missing installed Linux application icon")
+    if not (image / "resources/app/pedestal/resources/icon/app.ico").is_file():
+        raise ValueError("Missing upstream product icon")
     if not home.is_dir() or home.stat().st_uid != os.getuid():
         raise ValueError("HOME must exist and belong to the installing user")
     mime_tool = shutil.which("gio")
@@ -297,16 +299,20 @@ def install(image, home, profile=None, direct_launch=False, preserve_defaults=Fa
     supported_ids = (apm_package + ".desktop",) if apm_package else product["desktopIds"]
     if desktop_id is not None and desktop_id not in supported_ids:
         raise ValueError("Unsupported desktop identity")
-    requested_id = desktop_id
-    desktop_id = desktop_id or (apm_package + ".desktop" if apm_package else (
-        "hit-welink-native.desktop" if product["id"] == "hit" else product["packageName"] + ".desktop"))
-    legacy = applications / "cn.edu.hit.welink.native.desktop"
-    if product["id"] == "hit" and not apm_package and not requested_id and not (applications / desktop_id).exists() and legacy.is_file() and not legacy.is_symlink():
-        lines = legacy.read_text(encoding="utf-8").splitlines()
-        if ("TryExec=" + desktop_value(str(launcher)) in lines and
-                "Name=WeLink (HIT Native)" in lines and "StartupWMClass=HIT APP" in lines):
-            # Keep existing menu/pinned-launcher identity when upgrading rina.
-            desktop_id = legacy.name
+    if system_entry and (not preserve_defaults or desktop_id or apm_package):
+        raise ValueError("System desktop integration requires a native package and preserved defaults")
+    if not desktop_id:
+        desktop_id = (apm_package or product["packageName"]) + ".desktop"
+        # Retain an owned pre-package launcher rather than creating a second ID.
+        if not apm_package and not (applications / desktop_id).exists():
+            for previous_id in supported_ids:
+                previous = applications / previous_id
+                if previous.is_file() and not previous.is_symlink():
+                    lines = previous.read_text(encoding="utf-8").splitlines()
+                    if ("TryExec=" + desktop_value(str(launcher)) in lines and
+                            "StartupWMClass=" + product["vendorProduct"] in lines):
+                        desktop_id = previous_id
+                        break
     autostart_update = None
     if autostart_file is not None:
         if previous_image is None or autostart_file.parent.resolve() != autostart_file.parent:
@@ -347,8 +353,22 @@ def install(image, home, profile=None, direct_launch=False, preserve_defaults=Fa
             key + "=" + replacement[key] if (key := line.partition("=")[0]) in replacement else line
             for line in lines) + "\n"
     entry = applications / desktop_id
-    writes = [(launcher, launcher_text(image, profile, direct_launch, apm_package, product), 0o755),
-              (entry, desktop_text(image, launcher, apm_package, product), 0o644)]
+    writes = [(launcher, launcher_text(image, profile, direct_launch, apm_package, product), 0o755)]
+    if system_entry:
+        if any(os.path.lexists(applications / name) for name in supported_ids):
+            raise ValueError("A user desktop entry appeared during the system update")
+        entry = Path('/usr/share/applications') / desktop_id
+        app = Path('/opt/apps') / product['packageName']
+        info = entry.stat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid or info.st_mode & 0o022 or
+                entry.resolve() != app / 'entries/applications' / desktop_id):
+            raise ValueError("Missing trusted package desktop entry")
+        fields = entry.read_text().splitlines()
+        if ('StartupWMClass=' + product['vendorProduct'] not in fields or
+                'TryExec=' + str(app / 'files/bin/launch') not in fields):
+            raise ValueError("Package desktop entry belongs to another product")
+    else:
+        writes.append((entry, desktop_text(image, launcher, apm_package, product), 0o644))
     if autostart_update is not None:
         writes.append((autostart_file, autostart_update, stat.S_IMODE(autostart_file.stat().st_mode)))
     if plan_only:
@@ -376,7 +396,7 @@ def install(image, home, profile=None, direct_launch=False, preserve_defaults=Fa
         if defaults != [desktop_id]:
             raise RuntimeError("Desktop default was not registered for " + mime + ": " + query.strip())
     update = shutil.which("update-desktop-database")
-    if update:
+    if update and not system_entry:
         subprocess.run([update, str(applications)], env=environment, check=True)
     return launcher, entry
 
@@ -390,19 +410,21 @@ def main():
     parser.add_argument("--direct-launch", action="store_true", help="Explicitly use exec instead of systemd-run (isolated/non-systemd sessions)")
     parser.add_argument("--preserve-defaults", action="store_true", help="Preserve all current desktop/MIME defaults without invoking registration")
     parser.add_argument("--desktop-id", help="Preserve the exact current product desktop identity")
+    parser.add_argument("--system-entry", action="store_true", help="Retain the native package's existing system menu entry")
     parser.add_argument("--apm-package", help="Use isolated Amber PM launch/profile/desktop context; preserve all MIME defaults")
     parser.add_argument("--previous-image", type=Path, help="Previous image, for owned autostart migration")
     parser.add_argument("--autostart-file", type=Path, help="Exact existing profile-owned autostart entry to migrate without enabling it")
     parser.add_argument("--plan", action="store_true", help="Output exact activation writes as JSON without modifying integration")
     args = parser.parse_args()
     result = install(args.image, args.home, args.profile, args.direct_launch, args.preserve_defaults,
-                     args.desktop_id, args.previous_image, args.autostart_file, args.plan, args.apm_package, args.product)
+                     args.desktop_id, args.previous_image, args.autostart_file, args.plan, args.apm_package, args.product,
+                     system_entry=args.system_entry)
     if args.plan:
         print(json.dumps(result, separators=(",", ":")))
         return
     launcher, entry = result
     print("Installed launcher:", launcher)
-    print("Installed desktop entry:", entry)
+    print("Retained system desktop entry:" if args.system_entry else "Installed desktop entry:", entry)
     print("Preserved existing MIME defaults" if args.preserve_defaults or args.apm_package else "Registered schemes: " + ", ".join(SCHEMES))
     print("The application was not started; existing authentication/profile state was not changed.")
 

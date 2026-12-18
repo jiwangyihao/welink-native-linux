@@ -524,8 +524,11 @@ class LinuxConferenceService {
     } catch (error) { return this.rejected(error); }
   }
 
-  enterAnonymousConfWithConfId(params) {
-    return this.run('conference.joinAnonymous', { ...params, disconnectAudio: this.disconnectAudio });
+  async enterAnonymousConfWithConfId(params) {
+    const reply = await this.run('conference.joinAnonymous', { ...params, disconnectAudio: this.disconnectAudio });
+    const param = reply.result === 0 ? { reason_code: 0, reason: '', state: reply.param } : reply.param;
+    await this.Pedestal.sendBroadcast('broadcast://private_conference/hwm/notifyCheckAnonymouseJoinConf', param);
+    return reply;
   }
   addConfAttendee(params) { return this.run('conference.invite', params); }
   changeNativeLangCode(langCode) { return this.run('language.set', { langCode }); }

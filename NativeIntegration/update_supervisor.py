@@ -503,17 +503,20 @@ class Transaction:
         self.journal['profileStat'] = [self.profile.stat().st_dev, self.profile.stat().st_ino]
         self.journal['backupStat'] = [self.backup.stat().st_dev, self.backup.stat().st_ino]
         desktop_id = self.request['desktopId']
-        if desktop_id not in ((self.apm_package + '.desktop',) if self.apm_package else self.product['desktopIds']):
+        system_entry = desktop_id is None and not self.apm_package
+        if not system_entry and desktop_id not in ((self.apm_package + '.desktop',) if self.apm_package else self.product['desktopIds']):
             raise RuntimeError('Unsupported installed desktop identity')
-        paths = [self.home / '.local/bin' / (self.product['stateName'] + ('-apm' if self.apm_package else '')),
-                 self.home / '.local/share/applications' / desktop_id]
+        paths = [self.home / '.local/bin' / (self.product['stateName'] + ('-apm' if self.apm_package else ''))]
+        if not system_entry:
+            paths.append(self.home / '.local/share/applications' / desktop_id)
         if self.request.get('autostartFile'):
             paths.append(Path(self.request['autostartFile']))
         self.journal['files'] = [{'path': str(path), 'before': snapshot(path), 'installed': None} for path in paths]
         self.save('prepared')
         fd = sealed_asset(self.work, self.manifest['integration'])
         try:
-            command = ['/usr/bin/python3', '-I', '/proc/self/fd/' + str(fd), '--image', str(self.target), '--profile', str(self.profile), '--preserve-defaults', '--desktop-id', desktop_id]
+            command = ['/usr/bin/python3', '-I', '/proc/self/fd/' + str(fd), '--image', str(self.target), '--profile', str(self.profile), '--preserve-defaults']
+            command.extend(['--system-entry'] if system_entry else ['--desktop-id', desktop_id])
             if self.apm_package:
                 command.extend(['--apm-package', self.apm_package])
             if not self.systemd:

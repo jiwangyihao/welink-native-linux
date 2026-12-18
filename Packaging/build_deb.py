@@ -16,7 +16,7 @@ sys.path.insert(0, str(HERE))
 import seed
 
 HOST_GRAPHICS_PACKAGES = ("libgbm1:i386", "libdrm2:i386", "libgl1-mesa-dri:i386")
-DEPENDENCIES = ("bash, python3 (>= 3.11), libc6-i386 (>= 2.41), "
+DEPENDENCIES = ("bash, python3 (>= 3.11), python3-pil, libc6-i386 (>= 2.41), "
                 f"{', '.join(HOST_GRAPHICS_PACKAGES)}, "
                 "ca-certificates, zenity, x11-utils, xdg-utils, wmctrl, libglib2.0-bin, "
                 "pkexec, sudo, dbus-user-session, coreutils, desktop-file-utils, util-linux")
@@ -31,8 +31,6 @@ set -euo pipefail
 self=$(readlink -f -- "${BASH_SOURCE[0]}")
 root=$(cd -- "$(dirname -- "$self")/.." && pwd -P)
 exec /usr/bin/python3 -I "$root/package_install.py" "$@"
-'''
-ICON = '''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><rect x="8" y="8" width="112" height="112" rx="26" fill="#1673c9"/><path d="M32 40h64v42H62L43 98V82H32z" fill="none" stroke="white" stroke-width="7" stroke-linejoin="round"/><circle cx="48" cy="61" r="4" fill="white"/><circle cx="64" cy="61" r="4" fill="white"/><circle cx="80" cy="61" r="4" fill="white"/></svg>
 '''
 
 
@@ -101,8 +99,7 @@ def build(args):
     PACKAGE = product["packageName"]
     APPROOT = Path("opt/apps") / PACKAGE
     command = "welink-native" if product["id"] == "hit" else "welink-native-standard"
-    title = "WeLink Native (HIT)" if product["id"] == "hit" else "WeLink Native"
-    title_zh = "WeLink 原生版（HIT，非官方）" if product["id"] == "hit" else "WeLink 原生版（非官方）"
+    title = product["vendorProduct"]
     extractor = "innoextract (>= 1.9)" if product["id"] == "hit" else "7zip | p7zip-full"
     args.output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".welink-deb-", dir=args.output) as temporary:
@@ -131,21 +128,20 @@ def build(args):
         (files / "chrome-sandbox").chmod(0o4755)
         put(tree, APPROOT / "files/bin/launch", LAUNCH, 0o755)
         put(tree, APPROOT / "files/bin/setup", SETUP, 0o755)
-        info = {"appid": PACKAGE, "name": title + " (unofficial)", "version": version,
+        info = {"appid": PACKAGE, "name": title, "version": version,
                 "arch": ["amd64"], "sourceCommit": args.source_commit, "product": product["id"]}
         put(tree, APPROOT / "info", json.dumps(info, indent=2) + "\n")
         desktop = (f"[Desktop Entry]\nType=Application\nVersion=1.0\nName={title}\n"
-                   f"Name[zh_CN]={title_zh}\n"
-                   "Comment=First-party native port; verifies lawful upstream inputs at first launch\n"
+                   f"Name[zh_CN]={title}\n"
+                   "Comment=Unofficial Linux port; verifies upstream inputs at first launch\n"
                    f"Exec=/{APPROOT}/files/bin/launch %u\nTryExec=/{APPROOT}/files/bin/launch\n"
                    f"Icon={PACKAGE}\nTerminal=false\nCategories=Network;InstantMessaging;\n"
                    f"StartupWMClass={product['vendorProduct']}\nMimeType=x-scheme-handler/hwwelink;x-scheme-handler/hwwemeeting;x-scheme-handler/cloudlink;\n")
         desktop_path = APPROOT / "entries/applications" / (PACKAGE + ".desktop")
-        icon_path = APPROOT / "entries/icons/hicolor/scalable/apps" / (PACKAGE + ".svg")
+        # The first-user installer obtains the actual logo from the verified
+        # vendor image. Never publish a substitute or embed proprietary art.
         put(tree, desktop_path, desktop)
-        put(tree, icon_path, ICON)
         link(tree, "usr/share/applications/" + PACKAGE + ".desktop", "/" + str(desktop_path))
-        link(tree, "usr/share/icons/hicolor/scalable/apps/" + PACKAGE + ".svg", "/" + str(icon_path))
         link(tree, "usr/bin/" + command, "/" + str(APPROOT / "files/bin/launch"))
         link(tree, "usr/bin/" + command + "-setup", "/" + str(APPROOT / "files/bin/setup"))
         documentation = Path("usr/share/doc") / PACKAGE

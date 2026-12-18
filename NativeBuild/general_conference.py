@@ -130,9 +130,40 @@ def _service(p):
     p.facade("init", 'async function(){await se.initAuth();const status=await Pedestal.callMethod('
              '"method://pedestal/getCurrLoginStatus",{entry:"conference plugin init"});'
              'return Object(o.b)({...status,entry:"init"})}')
+    # On a cold guest launch module 444 sees no login transition. Reuse the
+    # original guest watermark (438.a) and toolbar builders before admission.
+    p.replace('m=async()=>{await o.default.setWaterMark({color:1,content:""})}',
+              'm=async()=>{return o.default.setWaterMark({color:1,content:""})}')
+    p.facade("enterAnonymousConfWithConfId", r'''async function(params){
+        const guest=()=>S.a.getStore("isUserLogined")===false && !S.a.getStore("loginIntent") && !se.bridge.account;
+        if(!guest())return se.enterAnonymousConfWithConfId(params);
+        const {intent,generation}=se.bridge;
+        const current=()=>{
+            se.requireSession(intent);
+            if(!guest()||se.bridge.generation!==generation)
+                throw Object.assign(new Error("Guest meeting owner changed"),{code:"SESSION_CHANGED"});
+        };
+        try{
+            current();
+            const watermark=await n(438).a();
+            current();
+            if(watermark.result!==0){await i(watermark.param);return watermark}
+            const toolbar=await se.sendCancelConfigUISdk();
+            current();
+            if(toolbar.result!==0 && !(toolbar.param?.reason_code==="UI_POLICY_PARTIAL" && toolbar.param.applied===true)){
+                await i(toolbar.param);return toolbar;
+            }
+            const detail=await se.sendOpenDetailConfigUISdk(false);
+            current();
+            if(detail.result!==0){await i(detail.param);return detail}
+        }catch(error){
+            const failure=se.rejected(error);await i(failure.param);return failure;
+        }
+        return se.enterAnonymousConfWithConfId(params);
+    }''')
     direct = (
         "initConf", "setProxy", "openNetDetect", "openMediaSet", "usgLogin", "setSelfInfo",
-        "usgLogout", "enterAnonymousConfWithConfId", "getUsgToken", "joinConfByID", "startCall",
+        "usgLogout", "getUsgToken", "joinConfByID", "startCall",
         "setMicState", "setCameraState", "setRecordTipState", "setNoiseReduce", "setDisconnectAudio",
         "setWaterMark", "startCtdCall", "createConf", "getVMRList", "changeVmrInfo", "oneKeyEnterConf",
         "getConfInfo", "addConfAttendee", "sendConfigUISdk", "sendCancelConfigUISdk",

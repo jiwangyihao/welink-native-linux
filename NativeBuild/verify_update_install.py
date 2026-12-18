@@ -47,7 +47,7 @@ def verify_product(product):
                 (image / filename).write_text('synthetic installer input: ' + filename)
                 (image / filename).chmod(0o644 if filename == 'LICENSE' else 0o755)
             (image / 'chrome-sandbox').chmod(0o4755)
-            icon = image / 'resources/app/pedestal/resources/icon/app.png'
+            icon = image / 'resources/app/pedestal/resources/icon/app.ico'
             icon.parent.mkdir(parents=True)
             icon.write_bytes(b'synthetic icon metadata fixture')
         (base / 'LICENSE').chmod(0o600)
@@ -171,6 +171,10 @@ def verify_product(product):
         (config / 'mimeapps.list').write_text('[Default Applications]\ntext/plain=keep-editor.desktop;\n')
         _, installed = desktop.install(target, home)
         assert installed == entry, (installed, entry)
+        fields = installed.read_text().splitlines()
+        assert 'Name=' + product['vendorProduct'] in fields
+        assert 'Name[zh_CN]=' + product['vendorProduct'] in fields
+        assert 'Icon=' + desktop.desktop_value(str(target / 'resources/app/pedestal/resources/icon/app.ico')) in fields
         for alternative in product['desktopIds'][1:]:
             assert not (entry.parent / alternative).exists()
         assert 'text/plain=keep-editor.desktop;' in (config / 'mimeapps.list').read_text()

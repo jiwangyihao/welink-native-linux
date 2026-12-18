@@ -44,6 +44,21 @@ function desktopId(home, baseImage, profile, apmPackage, product) {
       if (text.includes('StartupWMClass=' + product.vendorProduct) && text.includes('TryExec=' + launcher.replace(/\\/g, '\\\\'))) return id;
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
+  // A package-owned launcher needs no user desktop override. Never take over
+  // an existing, customized entry just because a system entry also exists.
+  const id = product.packageName + '.desktop';
+  if (!apmPackage && !product.desktopIds.some(name => fs.lstatSync(path.join(directory, name), { throwIfNoEntry: false }))) {
+    const file = path.join('/usr/share/applications', id);
+    const app = path.join('/opt/apps', product.packageName);
+    try {
+      const owner = fs.statSync(file);
+      const fields = fs.readFileSync(file, 'utf8').split('\n');
+      if (owner.isFile() && owner.uid === 0 && !(owner.mode & 0o022) &&
+          fs.realpathSync(file) === path.join(app, 'entries/applications', id) &&
+          fields.includes('StartupWMClass=' + product.vendorProduct) &&
+          fields.includes('TryExec=' + path.join(app, 'files/bin/launch'))) return null;
+    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
   throw failure('EINTEGRATION', 'No owned native desktop integration was found. The running app was not changed.');
 }
 function progressWindow(electron, parent, cancel) {

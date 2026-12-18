@@ -345,8 +345,7 @@ console.log(JSON.stringify({ filename: settings.filename, enabled: settings.get(
         self.put(self.profile / ".native-product.json", json.dumps({"format": 1, "product": product, "apmPackage": self.apm or None}).encode())
         self.put(self.profile / "sentinel", b"existing profile state\n")
         self.launcher = self.home / ".local/bin" / name
-        self.desktop = self.home / ".local/share/applications" / ((self.apm + ".desktop") if apm else (
-            "hit-welink-native.desktop" if product == "hit" else self.product["packageName"] + ".desktop"))
+        self.desktop = self.home / ".local/share/applications" / ((self.apm or self.product["packageName"]) + ".desktop")
         self.base = self.install / f"{self.product['stateName']}-r{major}.1/image"
         self.target = self.install / f"{self.product['stateName']}-r{major}.2/image"
         for image, version in ((self.base, f"r{major}.1"), (self.target, f"r{major}.2")):
@@ -378,8 +377,7 @@ temporary.replace(receipt)
                 shlex.quote(str(image / "electron")) + " -I " + shlex.quote(str(native / "activation_probe.py")) +
                 ' "$@"\n').encode(), 0o755)
             (image / "launch-welink").symlink_to("resources/app/native/launch-welink")
-            self.put(image / "resources/app/pedestal/resources/icon/app.png", base64.b64decode(
-                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1kAAAAASUVORK5CYII="))
+            self.put(image / "resources/app/pedestal/resources/icon/app.ico", b"synthetic product icon fixture")
         command = [sys.executable, "-I", str(self.package / "tools/install_desktop.py"),
                    "--image", str(self.base), "--home", str(self.home), "--profile", str(self.profile),
                    "--preserve-defaults"]
@@ -560,7 +558,7 @@ if package_install.installed_image(launcher, install, product)[0] != image:
         inputs = self.root / "recipe-inputs"
         inputs.mkdir()
         shutil.copyfile(seed.TOOLS / self.product["inputLock"], inputs / "image-inputs.lock.json")
-        for name in ("package.json", "pedestal/resources/icon/app.png"):
+        for name in ("package.json", "pedestal/resources/icon/app.ico"):
             target = inputs / "vendor-app" / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(self.target / "resources/app" / name, target)

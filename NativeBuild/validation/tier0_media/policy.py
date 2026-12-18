@@ -6,6 +6,7 @@ The same-UID host and display/session services are trusted, as in the original
 contained launcher. Receipts are evidence bindings, not cryptographic attestations.
 """
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -16,15 +17,21 @@ import socket
 import stat
 import time
 import ipaddress
+import pwd
+import shlex
 
 SCHEMA = "tier0-media-config/v1"
+APM_SCHEMA = "tier0-media-config/v2"
+PERSISTENT_SCHEMA = "tier0-media-config/v3"
+PERSISTENT_RUNTIME = "tier0-media-persistent-welink/v1"
+WELINK_PACKAGE = "io.github.jiwangyihao.welink.native"
 SOURCE_NAMES = (
-    "cli.py", "policy.py", "launcher.py", "graph.py", "renderer.py",
+    "cli.py", "policy.py", "launcher.py", "graph.py", "renderer.py", "apm.py",
     "renderer.cjs", "video.py", "self_test.py", "native_owner.c",
     "exact_rx_verifier.c", "exact_rx_cases.c",
 )
 RENDER_FLAGS = ["--use-gl=angle", "--use-angle=swiftshader", "--disable-dev-shm-usage",
-                "--disable-gpu-memory-buffer-video-frames"]
+                "--disable-gpu-memory-buffer-video-frames", "--disable-gpu-compositing"]
 PIN_PATHS = {"entry": "resources/app/native/launch-welink",
              "supervisor": "resources/app/native/update_supervisor.py",
              "electron": "electron", "package": "resources/app/package.json",
@@ -129,9 +136,136 @@ def private_dir(path, uid):
     require(info.st_uid == uid and not info.st_mode & 0o077, "Directory must be private and configured-UID owned")
 
 
+def apm_module():
+    spec = importlib.util.spec_from_file_location("tier0_apm_runtime", Path(__file__).with_name("apm.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+def is_persistent(config):
+    return config.get("schema") == PERSISTENT_SCHEMA
+
+
+def directory_identity(path, uid):
+    path = Path(path)
+    info = path.lstat()
+    require(path.resolve(strict=True) == path and stat.S_ISDIR(info.st_mode) and
+            info.st_uid == uid and not info.st_mode & 0o022, "Unsafe persistent directory: " + str(path))
+    return {"dev": info.st_dev, "ino": info.st_ino, "uid": info.st_uid, "mode": stat.S_IMODE(info.st_mode)}
+
+
+def persistent_paths(config):
+    home, image = Path(config["home"]), Path(config["image"])
+    require(Path(config["profile"]) == home / ".local/share/welink-native/profile",
+            "Persistent WeLink requires its original normal profile, never an APM or replacement profile")
+    require(image.parent.parent == home / ".local/opt" and image.name == "image" and
+            re.fullmatch(r"welink-native-r46\.(0|[1-9][0-9]*)", image.parent.name),
+            "Persistent WeLink requires a normal installed r46 image")
+    return home, image, Path(config["profile"])
+
+
+def persistent_snapshot(config):
+    """Read installation/ownership metadata only; never enumerate account data."""
+    home, image, profile = persistent_paths(config)
+    account = pwd.getpwuid(config["uid"])
+    require(account.pw_name == config["user"] and account.pw_dir == str(home) and home.parent == Path("/home"),
+            "Persistent HOME must be the real desktop account's passwd HOME")
+    require(image.resolve(strict=True) == image, "Installed WeLink image must be canonical")
+    package = load_json(image / "resources/app/package.json", uid=config["uid"])
+    metadata = load_json(image / "resources/app/native/build.json", uid=config["uid"])
+    build = "welink-native-linux-ia32-" + image.parent.name.removeprefix("welink-native-")
+    require(metadata.get("build") == build and metadata.get("product") == "welink" and
+            metadata.get("platform") == "linux" and metadata.get("arch") == "ia32" and
+            metadata.get("upstream") == {"product": "WeLink", "version": "7.59.1"} and
+            package.get("productName") == "WeLink" and package.get("version") == "7.59.1" and
+            package.get("main") == "main.js", "Installed build is not the normal official WeLink product")
+    marker = profile / ".native-product.json"
+    require(load_json(marker, private=True, uid=config["uid"]) ==
+            {"format": 1, "product": "welink", "apmPackage": None}, "Original normal WeLink ownership marker is required")
+    directories = {str(path): directory_identity(path, config["uid"]) for path in
+                   (home, home / ".config", home / ".cache", profile.parent, profile, profile / "runtime")}
+    launcher = home / ".local/bin/welink-native"
+    launcher_hash = digest(launcher)
+    require(launcher.stat().st_uid == config["uid"] and os.access(launcher, os.X_OK), "Normal WeLink launcher owner/mode mismatch")
+    lines = launcher.read_text().splitlines()
+    require("export WELINK_NATIVE_PROFILE_DIR=" + shlex.quote(str(profile)) in lines and
+            "image=" + shlex.quote(str(image)) in lines, "Normal installer must point WeLink to this image and original profile")
+    # Only lstat these product roots/entrypoints, never read their account files.
+    # Also conceal alternate home media sockets/config; private endpoints are mandatory.
+    blocked = [home / relative for relative in (
+        ".local/share/hit-welink-native", ".local/share/hit-welink-native-apm",
+        ".config/cn.edu.hit.welink.native", ".config/cn.edu.hit.welink.native.apm",
+        ".cache/cn.edu.hit.welink.native", ".cache/hit-welink-native",
+        ".local/opt/hit-welink-native", ".local/opt/hit-welink-native-apm",
+        ".local/bin/hit-welink-native", ".local/bin/hit-welink-native-apm",
+        ".local/share/applications/cn.edu.hit.welink.native.desktop",
+        ".local/share/applications/cn.edu.hit.welink.native.apm.desktop",
+        ".local/share/applications/hit-welink-native.desktop",
+        ".config/pulse", ".pulse", ".config/pipewire")]
+    blocked += [path for path in (home / ".local/opt").iterdir() if path.name.startswith("hit-welink-native-r45.")]
+    autostart = home / ".config/autostart"
+    if autostart.is_dir():
+        blocked += [path for path in autostart.iterdir() if path.name.startswith(("cn.edu.hit.welink.native", "hit-welink-native"))]
+    masks = {}
+    for path in blocked:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        require(not stat.S_ISLNK(info.st_mode), "Protected home endpoint is an alias; resolve its boundary explicitly: " + str(path))
+        require(stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) or stat.S_ISSOCK(info.st_mode),
+                "Unexpected protected home endpoint kind")
+        masks[str(path)] = "directory" if stat.S_ISDIR(info.st_mode) else "file"
+    return {"schema": PERSISTENT_RUNTIME, "product": "welink", "package": WELINK_PACKAGE, "build": build,
+            "directories": directories, "marker_sha256": digest(marker), "build_sha256": digest(image / "resources/app/native/build.json"),
+            "launcher": {"path": str(launcher), "sha256": launcher_hash}, "blocked_home": masks}
+
+
+def validate_persistent(config):
+    home, image, profile = persistent_paths(config)
+    value = config["persistent"]
+    require(isinstance(value, dict) and set(value) == {"schema", "product", "package", "build", "directories",
+            "marker_sha256", "build_sha256", "launcher", "blocked_home"} and value["schema"] == PERSISTENT_RUNTIME and
+            value["product"] == "welink" and value["package"] == WELINK_PACKAGE,
+            "Explicit persistent normal-WeLink metadata descriptor required")
+    expected_directories = {str(path) for path in (home, home / ".config", home / ".cache", profile.parent, profile, profile / "runtime")}
+    launcher = value["launcher"]
+    require(value["build"] == "welink-native-linux-ia32-" + image.parent.name.removeprefix("welink-native-") and
+            is_hash(value["marker_sha256"]) and is_hash(value["build_sha256"]) and isinstance(launcher, dict) and
+            set(launcher) == {"path", "sha256"} and launcher["path"] == str(home / ".local/bin/welink-native") and
+            is_hash(launcher["sha256"]), "Persistent build/marker/normal launcher identity is incomplete")
+    require(isinstance(value["directories"], dict) and set(value["directories"]) == expected_directories,
+            "Persistent metadata must bind original HOME/config/cache/state/profile/runtime directories")
+    for identity in value["directories"].values():
+        require(isinstance(identity, dict) and set(identity) == {"dev", "ino", "uid", "mode"} and
+                all(type(number) is int and number >= 0 for number in identity.values()) and
+                identity["uid"] == config["uid"] and identity["ino"] > 0 and not identity["mode"] & 0o022,
+                "Invalid persistent directory ownership/inode evidence")
+    require(isinstance(value["blocked_home"], dict) and all(Path(path).is_relative_to(home) and Path(path) != home and
+            ".." not in Path(path).parts and kind in ("file", "directory") for path, kind in value["blocked_home"].items()),
+            "Protected home masks escaped their original HOME")
+    require(config["video_device"] == "/dev/video42" and config["video_label"] == "WeLink-T0-2F27FC00",
+            "Persistent WeLink requires the approved synthetic video42 endpoint and exact label")
+
+
+def require_persistent_receipt(config, boundary):
+    if is_persistent(config):
+        value = boundary.get("persistent", {})
+        require(value.get("descriptor_sha256") == object_hash(config["persistent"]) and
+                value.get("directories") == config["persistent"]["directories"] and
+                value.get("protected_home_masked") is True and value.get("real_home_bound") is True,
+                "Persistent proof lacks actual original HOME/profile and protected-product mount evidence")
+
+
+
 def validate_config(config):
-    require(isinstance(config, dict) and set(config) == CONFIG_FIELDS, "Unknown or missing configuration fields")
-    require(config["schema"] == SCHEMA, "Unsupported configuration schema")
+    require(isinstance(config, dict), "Configuration must be an object")
+    apm = config.get("schema") == APM_SCHEMA
+    persistent = is_persistent(config)
+    require(set(config) == CONFIG_FIELDS | ({"apm"} if apm else {"persistent"} if persistent else set()), "Unknown or missing configuration fields")
+    require(config["schema"] in (SCHEMA, APM_SCHEMA, PERSISTENT_SCHEMA), "Unsupported configuration schema")
+    if apm:
+        apm_module().validate_descriptor(config["apm"], sys_policy())
     require(type(config["uid"]) is int and 0 < config["uid"] < 2**31, "A non-root desktop UID is required")
     for key in ("run_id", "hostname", "user"):
         require(isinstance(config[key], str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", config[key]),
@@ -156,7 +290,15 @@ def validate_config(config):
     pins = config["pins"]
     require(isinstance(pins, dict) and set(pins) == set(PIN_PATHS) | {"network_helper", "ffmpeg"}
             and all(is_hash(v) for v in pins.values()), "All reviewed image/tool SHA256 pins are required")
+    if persistent:
+        validate_persistent(config)
     return config
+
+
+def sys_policy():
+    # Modules are loaded by file under -I, not necessarily registered in sys.modules.
+    from types import SimpleNamespace
+    return SimpleNamespace(**globals())
 
 
 def source_hashes(directory=None):
@@ -180,6 +322,8 @@ def image_digest(config):
         else:
             require(stat.S_ISDIR(info.st_mode), "Non-file object in original image")
     require(entries, "Original image is empty")
+    if "apm" in config:
+        apm_module().verify_image(config, entries, sys_policy())
     return object_hash(entries)
 
 
@@ -214,6 +358,17 @@ def verify_inputs(config):
         require(os.access(path, os.X_OK) and not path.stat().st_mode & 0o6000 and digest(path) == config["pins"][key],
                 "Reviewed tool changed: " + key)
     build = build_manifest(config)
+    if "apm" in config:
+        apm_module().verify(config, build, sys_policy())
+    elif is_persistent(config):
+        require(persistent_snapshot(config) == config["persistent"], "Persistent installation/profile metadata changed; prepare fresh evidence")
+    else:
+        marker = Path(config["profile"]) / ".native-product.json"
+        if marker.exists():
+            ownership = load_json(marker, private=True)
+            require(not ownership.get("apmPackage"), "An APM profile requires explicit v2 installed-runtime configuration")
+            require(ownership.get("product") != "welink",
+                    "Normal WeLink must use persistent v3 configuration, never a blank HOME/fixture workflow")
     return source_hashes(), build
 
 

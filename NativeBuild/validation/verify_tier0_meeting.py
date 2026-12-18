@@ -7,11 +7,14 @@ No network, UI, microphone, camera, permission or account operations occur here.
 
 import argparse
 import copy
+import datetime
 import hashlib
 import ipaddress
 import json
 import math
+import re
 from pathlib import Path
+from urllib.parse import urlparse
 import struct
 import sys
 import time
@@ -22,6 +25,7 @@ BUNDLE_SCHEMA = "tier0-meeting-bundle/v1"
 IDENTITY_FIELDS = ("client_id", "run_id", "boot_id", "host", "process", "build_sha256",
                    "source_sha256", "devices_sha256", "client_config_sha256")
 KINDS = ("audio", "video")
+RECEIVER_BACKEND = "fixed-steam-wasapi-loopback/v2"
 
 
 def require(condition, message):
@@ -155,6 +159,42 @@ def validate_cdp_provenance(receipt, root, observations):
         checked = require_collector_netns(namespaces.get("collector"), namespaces.get("listener"), process.get("network_namespace"))
         require(namespaces == checked and observations.get("network_namespaces") == checked,
                 "CDP_NAMESPACE_MISMATCH: actual Node collector did not retain the checked listener namespace")
+    inspector = observations.get("transport")
+    if "electron_web_contents_id" in request:
+        require(inspector == "electron-main-inspector/webContents.debugger", "Electron inspector transport provenance mismatch")
+        require(type(request["electron_web_contents_id"]) is int
+                and request["electron_web_contents_id"] == observations.get("electron_web_contents_id"),
+                "Inspector webContents provenance mismatch")
+        target = observations.get("target_binding") or {}
+        socket = urlparse(target.get("inspector_websocket_url", ""))
+        require(target.get("inspector_target_id") == request.get("target_id") and target.get("inspector_target_type") == "node"
+                and socket.scheme == "ws" and socket.hostname in ("127.0.0.1", "::1")
+                and socket.port == urlparse(request.get("cdp", "")).port and socket.path == "/" + request.get("target_id", ""),
+                "Inspector target/socket provenance mismatch")
+        require(target.get("debugger_cleanup") == {"attached_by_collector": True, "object_group_released": True, "detached": True},
+                "Collector did not complete its owned debugger cleanup")
+        documents = []
+        for phase in ("before", "after"):
+            snapshot = target.get(phase) or {}
+            require(snapshot.get("web_contents_id") == request["electron_web_contents_id"]
+                    and snapshot.get("origin") == request.get("meeting_origin"),
+                    "Inspector webContents/origin provenance mismatch: " + phase)
+            main = snapshot.get("main_process") or {}
+            require(all(main.get(key) == process.get(key) for key in ("pid", "start_id", "executable", "uid", "network_namespace")),
+                    "Inspector main process identity mismatch: " + phase)
+            renderer = snapshot.get("renderer_process") or {}
+            require(renderer.get("pid") != main.get("pid") and renderer.get("executable") == main.get("executable")
+                    and renderer.get("uid") == main.get("uid"), "Inspector renderer process mismatch: " + phase)
+            frame = snapshot.get("main_frame") or {}
+            require(frame.get("id") and frame.get("loader_id")
+                    and str(frame.get("url", "")).startswith(str(request.get("meeting_origin", "")) + "/"),
+                    "Inspector main frame is not the actual meeting document: " + phase)
+            documents.append(frame)
+        require(documents[0] == documents[1], "Meeting document navigated during inspector collection")
+    else:
+        require(inspector is None and observations.get("electron_web_contents_id") is None
+                and observations.get("target_binding") is None,
+                "Direct-page collection must not claim an inspector transport")
 
 
 def validate_linux_route(receipt, root, config):
@@ -355,6 +395,107 @@ def native_transmit(receipt, review, config, client, kind):
             "Native exact app source selection is not established")
 
 
+_UTC_SECONDS = re.compile(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.(\d{7})Z")
+
+
+def utc_epoch(value, label):
+    """Parse the V2 receiver receipts' actual sub-millisecond UTC timestamps."""
+    require(isinstance(value, str), "V2 receiver " + label + " must be an explicit UTC timestamp string")
+    match = _UTC_SECONDS.fullmatch(value)
+    require(match is not None, "V2 receiver " + label + " is not the pinned sub-millisecond UTC form")
+    year, month, day, hour, minute, second, fraction = (int(part) for part in match.groups())
+    try:
+        moment = datetime.datetime(year, month, day, hour, minute, second, tzinfo=datetime.timezone.utc)
+    except ValueError as error:
+        raise ValueError("V2 receiver " + label + " is not a real UTC date") from error
+    return moment.timestamp() + fraction * 1e-7
+
+
+def validate_receiver_receipt_v2(worker, outer, spec):
+    """Validate the approved fixed Steam render-endpoint WASAPI loopback receiver.
+
+    Both JSON receipts are recorded facts of one bounded supervisor run. Nothing
+    here promotes a helper capture to peer acceptance or invents legacy fields."""
+    require(isinstance(worker, dict) and isinstance(outer, dict), "V2 receiver receipts must be JSON objects")
+    require(spec.get("native_audio_backend") == RECEIVER_BACKEND, "Receiver receipts do not match the configured V2 backend")
+    media = worker.get("media")
+    require(isinstance(media, dict), "V2 receiver worker receipt has no actual media record")
+    run = spec.get("receiver_run_id")
+    require(run and worker.get("run") == run, "V2 receiver capture belongs to another run")
+    require(worker.get("mode") == "live" and worker.get("complete") is True, "V2 receiver did not complete its bounded live capture")
+    require(worker.get("remoteDecoded") is False and worker.get("permissionRequested") is False,
+            "V2 receiver receipt must not claim decoding or permission actions")
+    require(worker.get("capability") == "Allowed" and worker.get("exitCode") == 0,
+            "V2 receiver capability or exit status mismatch")
+    seconds = worker.get("requestedSeconds")
+    require(type(seconds) is int and 1 <= seconds <= 30, "V2 receiver seconds outside the bounded 1..30 range")
+    endpoint = spec.get("native_audio_endpoints", {}).get("capture")
+    require(endpoint and worker.get("endpointId") == endpoint and media.get("endpoint") == endpoint,
+            "V2 receiver capture is not the explicitly configured authorized endpoint")
+    for role, field in (("receiver_source", "sourceSha256"), ("receiver_wrapper", "wrapperSha256")):
+        pinned = spec.get("tools", {}).get(role, {}).get("sha256")
+        require(pinned and worker.get(field) == pinned, "V2 receiver helper hash mismatch: " + role)
+    wrapper_pid = worker.get("wrapperPid")
+    require(type(wrapper_pid) is int and wrapper_pid > 0
+            and isinstance(worker.get("wrapperCreationFileTimeUtc"), str) and worker.get("wrapperCreationFileTimeUtc").isdigit(),
+            "V2 receiver wrapper identity is unavailable")
+    caller = media.get("caller")
+    require(isinstance(caller, dict) and caller.get("userDigest") == spec.get("expected_user_digest")
+            and caller.get("session") == spec.get("expected_session") and caller.get("elevated") is False
+            and caller.get("isAppContainer") is False and caller.get("pid") == wrapper_pid,
+            "V2 receiver caller identity mismatch")
+    sdk = media.get("sdk")
+    require(isinstance(sdk, dict) and type(sdk.get("pid")) is int and sdk.get("pid") > 0
+            and isinstance(sdk.get("creationFileTimeUtc"), str) and sdk.get("creationFileTimeUtc").isdigit()
+            and isinstance(sdk.get("creationUtc"), str) and sdk.get("creationUtc")
+            and isinstance(sdk.get("image"), str) and sdk.get("image")
+            and sdk.get("userDigest") == spec.get("expected_user_digest") and sdk.get("session") == spec.get("expected_session")
+            and sdk.get("elevated") is False and sdk.get("processHandleRetained") is True,
+            "V2 receiver SDK process identity is incomplete")
+    started = utc_epoch(media.get("startedUtc"), "startedUtc")
+    ended = utc_epoch(media.get("endedUtc"), "endedUtc")
+    utc_epoch(worker.get("terminalUtc"), "terminalUtc")
+    require(0 < ended - started <= seconds + 2, "V2 receiver capture window is not bounded by its request")
+    elapsed = media.get("captureElapsedMs")
+    require(type(elapsed) is int and 0 < elapsed <= (seconds + 2) * 1000, "V2 receiver capture elapsed time is unbounded")
+    cleanup = media.get("cleanup")
+    require(isinstance(cleanup, dict) and cleanup and all(type(value) is int and value == 0 for value in cleanup.values()),
+            "V2 receiver did not clean up every owned resource")
+    require(media.get("complete") is True and media.get("incomplete") is False and media.get("cleanupClean") is True
+            and media.get("stopReason") == "duration" and media.get("remoteDecoded") is False,
+            "V2 receiver buffer admission is incomplete or unclean")
+    require(media.get("pcmCommitPolicy") == "bounded-memory-until-final-admission-and-cleanup",
+            "V2 receiver PCM commit policy changed")
+    require(type(media.get("frames")) is int and media["frames"] > 0
+            and type(media.get("packets")) is int and media["packets"] > 0, "V2 receiver captured no frames/packets")
+    require(type(media.get("silentFrames")) is int and media.get("silentFrames") >= 0
+            and type(media.get("timestampErrors")) is int and media.get("timestampErrors") == 0,
+            "V2 receiver capture integrity counters are invalid")
+    require(type(media.get("wavRate")) is int and 8000 <= media["wavRate"] <= 96000
+            and type(media.get("wavChannels")) is int and media.get("wavChannels") in (1, 2),
+            "V2 receiver WAV format is outside the bounded matcher contract")
+    require(type(media.get("wavBytes")) is int and media["wavBytes"] > 0
+            and isinstance(media.get("wavSha256"), str) and len(media["wavSha256"]) == 64
+            and isinstance(media.get("wavPath"), str) and media.get("wavPath")
+            and isinstance(worker.get("stopPath"), str) and worker.get("stopPath"),
+            "V2 receiver capture artifact identity is unavailable")
+    require(type(outer.get("deadlineSeconds")) is int and 1 <= outer["deadlineSeconds"] <= 300
+            and type(outer.get("gracefulStopSeconds")) is int and 1 <= outer["gracefulStopSeconds"] <= 60,
+            "V2 receiver supervisor bounds are invalid")
+    require(outer.get("killed") is False and outer.get("timedOut") is False and outer.get("exited") is True
+            and outer.get("childExitCode") == 0 and outer.get("terminalPresent") is True
+            and outer.get("acceptableTermination") is True and outer.get("remoteDecoded") is False,
+            "V2 receiver supervisor termination is not clean and bounded")
+    require(outer.get("childPid") == wrapper_pid
+            and outer.get("childCreationFileTimeUtc") == worker.get("wrapperCreationFileTimeUtc"),
+            "V2 receiver supervisor is not bound to the actual wrapper process")
+    require(utc_epoch(outer.get("endedUtc"), "outer endedUtc") >= ended, "V2 receiver supervisor ended before the capture")
+    return {"backend": RECEIVER_BACKEND, "run": run, "started_at": started, "ended_at": ended,
+            "wav_sha256": media["wavSha256"], "wav_bytes": media["wavBytes"],
+            "wav_rate": media["wavRate"], "wav_channels": media["wavChannels"],
+            "sdk": {"pid": sdk["pid"], "creation_utc": sdk["creationUtc"]}}
+
+
 def native_receive(receipt, root, review, frames, config, sender, receiver, kind):
     proof = review.get("receive", {}).get(kind, {})
     require(proof.get("sender") == sender and proof.get("receiver") == receiver
@@ -385,18 +526,34 @@ def native_receive(receipt, root, review, frames, config, sender, receiver, kind
         require(receipt["files"].get("remote-reference.wav") == remote_hash
                 and receipt["files"].get("local-reference.wav") == local_hash,
                 "Both actual reference waveforms must accompany the receiver capture")
-        worker = load_json(confined(root, "audio-worker-result.json"))
-        supervisor = load_json(confined(root, "audio-supervisor-result.json"))
         spec = config["clients"][receiver]
-        require(worker.get("run") == spec.get("helper_run_id") == supervisor.get("run")
-                and worker.get("operation") == "capture" and supervisor.get("operation") == "capture"
-                and worker.get("exit_code") == 0 and supervisor.get("exit_code") == 0
-                and worker.get("operation_started") is True and worker.get("buffer_completed") is True
-                and worker.get("explicit_endpoint") == spec.get("native_audio_endpoints", {}).get("capture")
-                and worker.get("capture_wav_sha256") == match["capture_sha256"]
-                and supervisor.get("media_stopped_confirmed") is True
-                and supervisor.get("volume_restoration", {}).get("restored") is True,
-                "Actual bounded native receiver-capture/restoration receipts are incomplete or mismatched")
+        backend = spec.get("native_audio_backend")
+        if backend == RECEIVER_BACKEND:
+            require(match.get("backend") == RECEIVER_BACKEND, "Audio match does not cite the configured V2 receiver backend")
+            worker = load_json(confined(root, "audio-receiver-result.json"))
+            outer = load_json(confined(root, "audio-receiver-outer.json"))
+            facts = validate_receiver_receipt_v2(worker, outer, spec)
+            observed = receipt["identity"]["process"]
+            require(facts["sdk"]["pid"] == observed.get("pid")
+                    and facts["sdk"]["creation_utc"] == observed.get("start_id"),
+                    "V2 receiver capture SDK process is not the observed native app")
+            require(facts["wav_sha256"] == match.get("capture_sha256"), "V2 receiver WAV hash does not match the measured capture")
+            require(confined(root, match["capture_path"]).stat().st_size == facts["wav_bytes"],
+                    "V2 receiver WAV size does not match its recorded bounded buffer")
+        elif backend is None:
+            worker = load_json(confined(root, "audio-worker-result.json"))
+            supervisor = load_json(confined(root, "audio-supervisor-result.json"))
+            require(worker.get("run") == spec.get("helper_run_id") == supervisor.get("run")
+                    and worker.get("operation") == "capture" and supervisor.get("operation") == "capture"
+                    and worker.get("exit_code") == 0 and supervisor.get("exit_code") == 0
+                    and worker.get("operation_started") is True and worker.get("buffer_completed") is True
+                    and worker.get("explicit_endpoint") == spec.get("native_audio_endpoints", {}).get("capture")
+                    and worker.get("capture_wav_sha256") == match["capture_sha256"]
+                    and supervisor.get("media_stopped_confirmed") is True
+                    and supervisor.get("volume_restoration", {}).get("restored") is True,
+                    "Actual bounded native receiver-capture/restoration receipts are incomplete or mismatched")
+        else:
+            require(False, "Unknown Windows native audio backend: " + str(backend))
         measured = audio_match(root / "remote-reference.wav", root / "local-reference.wav", root / match["capture_path"])
         require(measured["decoded_seconds"] >= 1 and measured["remote_correlation"] >= 0.70
                 and measured["local_correlation"] < 0.35, "Audio fails remote match/local-loopback negative control")
@@ -992,6 +1149,384 @@ class EvidenceRegressions(unittest.TestCase):
                 validate_cdp_provenance(receipt, root, observations)
 
 
+class FormalInterfaceRegressions(unittest.TestCase):
+    """Synthetic V2-receiver/inspector fixtures only; never live meeting evidence."""
+
+    def setUp(self):
+        import tempfile
+        self.temporary = tempfile.TemporaryDirectory(prefix="tier0-formal-")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+
+    def receiver_receipts(self):
+        worker = {
+            "run": "SYNTHETIC-RX-RUN", "mode": "live", "complete": True, "remoteDecoded": False,
+            "permissionRequested": False, "endpointId": "{SYNTHETIC-STEAM-ENDPOINT}", "requestedSeconds": 2,
+            "outerDeadlineUtc": "2026-12-01T00:00:45.0000000Z", "sourceSha256": "a" * 64, "wrapperSha256": "b" * 64,
+            "wrapperPid": 300, "wrapperCreationFileTimeUtc": "134405295403628590",
+            "stopPath": "C:\\synthetic\\ps-steam-rx-synthetic.stop",
+            "caller": {"userDigest": "synthetic-digest", "session": 1, "elevated": False,
+                       "isAppContainer": False, "pid": 300, "startUtc": "2026-12-01T00:00:00.0000000Z"},
+            "capability": "Allowed",
+            "media": {
+                "cleanup": {"stop": 0, "reset": 0, "captureRelease": 0, "audioRelease": 0, "sessionRelease": 0},
+                "complete": True, "remoteDecoded": False, "endpoint": "{SYNTHETIC-STEAM-ENDPOINT}",
+                "scope": "endpoint loopback packets admitted by session metadata; synthetic regression fixture",
+                "caller": {"userDigest": "synthetic-digest", "session": 1, "elevated": False,
+                           "isAppContainer": False, "pid": 300, "startUtc": "2026-12-01T00:00:00.0000000Z"},
+                "sdk": {"userDigest": "synthetic-digest", "session": 1, "elevated": False, "pid": 400,
+                        "creationFileTimeUtc": "134404860100625998",
+                        "creationUtc": "2026-11-30T04:20:10.0625998Z",
+                        "image": "C:\\synthetic\\app.exe", "processHandleRetained": True,
+                        "identityScope": "synthetic regression fixture, not a live process"},
+                "wavRate": 8000, "wavChannels": 1,
+                "pcmCommitPolicy": "bounded-memory-until-final-admission-and-cleanup",
+                "startedUtc": "2026-12-01T00:00:02.0000000Z", "stopReason": "duration",
+                "endedUtc": "2026-12-01T00:00:04.0000000Z", "captureElapsedMs": 2000,
+                "wavPath": "C:\\synthetic\\ps-steam-rx-synthetic.wav", "wavBytes": 32044,
+                "wavSha256": "d" * 64, "frames": 16000, "packets": 999, "silentFrames": 0,
+                "discontinuities": 0, "timestampErrors": 0, "cleanupClean": True, "incomplete": False,
+            },
+            "exitCode": 0, "terminalUtc": "2026-12-01T00:00:04.0500000Z",
+        }
+        outer = {"deadlineSeconds": 45, "gracefulStopSeconds": 5, "killed": False, "timedOut": False,
+                 "remoteDecoded": False, "childPid": 300, "childCreationFileTimeUtc": "134405295403628590",
+                 "exited": True, "childExitCode": 0, "terminalPresent": True,
+                 "acceptableTermination": True, "endedUtc": "2026-12-01T00:00:04.1000000Z"}
+        spec = {"receiver_run_id": "SYNTHETIC-RX-RUN", "expected_user_digest": "synthetic-digest",
+                "expected_session": 1, "native_audio_backend": RECEIVER_BACKEND,
+                "native_audio_endpoints": {"capture": "{SYNTHETIC-STEAM-ENDPOINT}"},
+                "tools": {"receiver_source": {"path": "C:\\synthetic\\ps-steam-rx.cs", "sha256": "a" * 64},
+                          "receiver_wrapper": {"path": "C:\\synthetic\\ps-steam-rx.ps1", "sha256": "b" * 64},
+                          "receiver_invoke": {"path": "C:\\synthetic\\invoke-steam-rx.ps1", "sha256": "c" * 64}}}
+        return worker, outer, spec
+
+    def test_receiver_receipt_v2_valid_and_rejections(self):
+        worker, outer, spec = self.receiver_receipts()
+        facts = validate_receiver_receipt_v2(worker, outer, spec)
+        self.assertEqual(facts["backend"], RECEIVER_BACKEND)
+        self.assertEqual(facts["sdk"]["pid"], 400)
+        self.assertEqual(facts["wav_bytes"], 32044)
+        mutations = [
+            ("wrong run", lambda w, o, s: w.update(run="other-run")),
+            ("wrong mode", lambda w, o, s: w.update(mode="probe")),
+            ("not complete", lambda w, o, s: w.update(complete=False)),
+            ("denied capability", lambda w, o, s: w.update(capability="Denied")),
+            ("nonzero exit", lambda w, o, s: w.update(exitCode=2)),
+            ("unbounded seconds", lambda w, o, s: w.update(requestedSeconds=31)),
+            ("zero seconds", lambda w, o, s: w.update(requestedSeconds=0)),
+            ("worker endpoint", lambda w, o, s: w.update(endpointId="{other}")),
+            ("media endpoint", lambda w, o, s: w["media"].update(endpoint="{other}")),
+            ("config endpoint", lambda w, o, s: s["native_audio_endpoints"].update(capture="{other}")),
+            ("source pin", lambda w, o, s: w.update(sourceSha256="c" * 64)),
+            ("wrapper pin", lambda w, o, s: w.update(wrapperSha256="c" * 64)),
+            ("caller digest", lambda w, o, s: w["media"]["caller"].update(userDigest="other")),
+            ("caller session", lambda w, o, s: w["media"]["caller"].update(session=2)),
+            ("elevated caller", lambda w, o, s: w["media"]["caller"].update(elevated=True)),
+            ("app-container caller", lambda w, o, s: w["media"]["caller"].update(isAppContainer=True)),
+            ("caller pid", lambda w, o, s: w["media"]["caller"].update(pid=301)),
+            ("sdk digest", lambda w, o, s: w["media"]["sdk"].update(userDigest="other")),
+            ("sdk session", lambda w, o, s: w["media"]["sdk"].update(session=2)),
+            ("sdk elevated", lambda w, o, s: w["media"]["sdk"].update(elevated=True)),
+            ("sdk handle", lambda w, o, s: w["media"]["sdk"].update(processHandleRetained=False)),
+            ("sdk pid", lambda w, o, s: w["media"]["sdk"].update(pid=0)),
+            ("buffer incomplete", lambda w, o, s: w["media"].update(incomplete=True)),
+            ("media not complete", lambda w, o, s: w["media"].update(complete=False)),
+            ("dirty cleanup", lambda w, o, s: w["media"]["cleanup"].update(stop=1)),
+            ("cleanup not clean", lambda w, o, s: w["media"].update(cleanupClean=False)),
+            ("stop reason", lambda w, o, s: w["media"].update(stopReason="error")),
+            ("timestamp errors", lambda w, o, s: w["media"].update(timestampErrors=1)),
+            ("no frames", lambda w, o, s: w["media"].update(frames=0)),
+            ("no packets", lambda w, o, s: w["media"].update(packets=0)),
+            ("wav rate", lambda w, o, s: w["media"].update(wavRate=4000)),
+            ("wav channels", lambda w, o, s: w["media"].update(wavChannels=3)),
+            ("wav bytes", lambda w, o, s: w["media"].update(wavBytes=0)),
+            ("wav hash length", lambda w, o, s: w["media"].update(wavSha256="d" * 63)),
+            ("pcm policy", lambda w, o, s: w["media"].update(pcmCommitPolicy="unbounded")),
+            ("window unbounded", lambda w, o, s: w["media"].update(endedUtc="2026-12-01T00:00:40.0000000Z")),
+            ("started after ended", lambda w, o, s: w["media"].update(startedUtc="2026-12-01T00:00:05.0000000Z")),
+            ("elapsed unbounded", lambda w, o, s: w["media"].update(captureElapsedMs=999999)),
+            ("killed supervisor", lambda w, o, s: o.update(killed=True)),
+            ("timed-out supervisor", lambda w, o, s: o.update(timedOut=True)),
+            ("child exit", lambda w, o, s: o.update(childExitCode=1)),
+            ("child pid", lambda w, o, s: o.update(childPid=301)),
+            ("child filetime", lambda w, o, s: o.update(childCreationFileTimeUtc="134405295403628591")),
+            ("unacceptable termination", lambda w, o, s: o.update(acceptableTermination=False)),
+            ("supervisor before capture", lambda w, o, s: o.update(endedUtc="2026-12-01T00:00:01.0000000Z")),
+            ("bad started stamp", lambda w, o, s: w["media"].update(startedUtc="2026-12-01T00:00:02Z")),
+        ]
+        for label, mutate in mutations:
+            with self.subTest(label):
+                worker, outer, spec = self.receiver_receipts()
+                mutate(worker, outer, spec)
+                with self.assertRaises(ValueError):
+                    validate_receiver_receipt_v2(worker, outer, spec)
+
+    def native_v2_bundle(self, mutate=None):
+        import math
+        import struct
+        import wave
+
+        def tone(frequency):
+            return b"".join(struct.pack("<h", int(6000 * math.sin(index * frequency * math.tau / 8000)))
+                            for index in range(16000))
+
+        remote, local = tone(719), tone(1327)
+        for name, data in (("remote-reference.wav", remote), ("local-reference.wav", local), ("received.wav", remote)):
+            with wave.open(str(self.root / name), "wb") as stream:
+                stream.setnchannels(1)
+                stream.setsampwidth(2)
+                stream.setframerate(8000)
+                stream.writeframes(data)
+        worker, outer, spec = self.receiver_receipts()
+        capture_hash = file_hash(self.root / "received.wav")
+        worker["media"].update(wavSha256=capture_hash, wavBytes=(self.root / "received.wav").stat().st_size,
+                               wavPath=str(self.root).replace("\\", "/") + "/ps-steam-rx-synthetic.wav")
+        worker.update(stopPath=str(self.root).replace("\\", "/") + "/ps-steam-rx-synthetic.stop")
+        match = {"schema": "tier0-audio-match/v1", "backend": RECEIVER_BACKEND, "run_id": "regression-only",
+                 "sender": "linux", "receiver": "windows", "capture_path": "received.wav",
+                 "capture_sha256": worker["media"]["wavSha256"],
+                 "reference_sha256": file_hash(self.root / "remote-reference.wav"),
+                 "local_reference_sha256": file_hash(self.root / "local-reference.wav"),
+                 "capture_started_at": utc_epoch(worker["media"]["startedUtc"], "startedUtc"),
+                 "capture_ended_at": utc_epoch(worker["media"]["endedUtc"], "endedUtc")}
+        if mutate:
+            mutate(worker, outer, match)
+        for name, payload in (("audio-receiver-result.json", worker), ("audio-receiver-outer.json", outer),
+                              ("audio-match.json", match)):
+            (self.root / name).write_text(json.dumps(payload), encoding="utf-8")
+        config = {"meeting_id": "regression-room", "meeting_origin": "https://example.invalid",
+                  "clients": {"linux": {"participant_id": "linux-member",
+                                        "sources": {"audio": {"sha256": file_hash(self.root / "remote-reference.wav")}}},
+                              "windows": {"participant_id": "windows-member", **spec,
+                                          "sources": {"audio": {"sha256": file_hash(self.root / "local-reference.wav")}}}}}
+        review = {"receive": {"audio": {"sender": "linux", "receiver": "windows",
+                                        "peer_participant_id": "linux-member",
+                                        "source_sha256": file_hash(self.root / "remote-reference.wav"),
+                                        "actual_remote_playout_observed": True}}}
+        receipt = {"kind": "windows-native", "run_id": "regression-only", "client": "windows",
+                   "identity": {"process": {"pid": 400, "start_id": worker["media"]["sdk"]["creationUtc"],
+                                            "executable_sha256": "synthetic"}},
+                   "files": {name: file_hash(self.root / name) for name in
+                             ("remote-reference.wav", "local-reference.wav", "received.wav",
+                              "audio-receiver-result.json", "audio-receiver-outer.json", "audio-match.json")}}
+        base_started = utc_epoch("2026-12-01T00:00:02.0000000Z", "fixture startedUtc")
+        base_ended = utc_epoch("2026-12-01T00:00:04.0000000Z", "fixture endedUtc")
+        frames = [{"at": base_started - 10, "path": "window-0.bmp"}, {"at": base_ended + 10, "path": "window-1.bmp"}]
+        return {"receipt": receipt, "review": review, "frames": frames, "config": config,
+                "worker": worker, "outer": outer, "match": match}
+
+    def test_native_receive_v2_accepts_consistent_synthetic_capture(self):
+        bundle = self.native_v2_bundle()
+        native_receive(bundle["receipt"], self.root, bundle["review"], bundle["frames"],
+                       bundle["config"], "linux", "windows", "audio")
+
+    def test_native_receive_v2_rejections(self):
+        cases = [
+            ("wrong sdk pid", None, lambda b: b["receipt"]["identity"]["process"].update(pid=401)),
+            ("wrong sdk start", None, lambda b: b["receipt"]["identity"]["process"].update(
+                start_id="2026-11-30T04:20:11.0625998Z")),
+            ("match backend", lambda w, o, m: m.pop("backend"), None),
+            ("wav hash", lambda w, o, m: w["media"].update(wavSha256="0" * 64), None),
+            ("wav bytes", lambda w, o, m: w["media"].update(wavBytes=999), None),
+            ("capture outside frames", lambda w, o, m: m.update(capture_started_at=m["capture_ended_at"] + 500), None),
+            ("supervisor killed", lambda w, o, m: o.update(killed=True), None),
+            ("unbounded window", lambda w, o, m: w["media"].update(endedUtc="2026-12-01T00:00:40.0000000Z"), None),
+            ("wrong endpoint", lambda w, o, m: w.update(endpointId="{other}"), None),
+        ]
+        for label, mutate, patch in cases:
+            with self.subTest(label):
+                bundle = self.native_v2_bundle(mutate)
+                if patch:
+                    patch(bundle)
+                with self.assertRaises(ValueError):
+                    native_receive(bundle["receipt"], self.root, bundle["review"], bundle["frames"],
+                                   bundle["config"], "linux", "windows", "audio")
+
+    def test_native_receive_v2_missing_receipt_files(self):
+        bundle = self.native_v2_bundle()
+        (self.root / "audio-receiver-outer.json").unlink()
+        with self.assertRaises(ValueError):
+            native_receive(bundle["receipt"], self.root, bundle["review"], bundle["frames"],
+                           bundle["config"], "linux", "windows", "audio")
+
+    def test_legacy_backend_still_requires_legacy_receipts(self):
+        bundle = self.native_v2_bundle()
+        bundle["config"]["clients"]["windows"].pop("native_audio_backend")
+        with self.assertRaises(ValueError):
+            native_receive(bundle["receipt"], self.root, bundle["review"], bundle["frames"],
+                           bundle["config"], "linux", "windows", "audio")
+
+    def test_altered_wav_rejected_through_bundle_hash_chain(self):
+        self.native_v2_bundle()
+        names = ("remote-reference.wav", "local-reference.wav", "received.wav",
+                 "audio-match.json", "audio-receiver-result.json", "audio-receiver-outer.json")
+        receipt = {"schema": BUNDLE_SCHEMA, "kind": "windows-native", "client": "windows",
+                   "run_id": "regression-only", "files": {name: file_hash(self.root / name) for name in names}}
+        (self.root / "receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
+        with (self.root / "received.wav").open("ab") as stream:
+            stream.write(b"\x00")
+        with self.assertRaisesRegex(ValueError, "Artifact hash mismatch"):
+            read_bundle(self.root)
+
+    def electron_fixtures(self):
+        target_id = "11111111-2222-4333-8444-555555555555"
+        process = {"pid": 100, "start_id": "10", "executable": "/opt/welink/electron",
+                   "uid": 1000, "network_namespace": "net:[200]"}
+        request = {"cdp": "http://127.0.0.1:9229", "target_id": target_id, "electron_web_contents_id": 7,
+                   "meeting_origin": "https://meeting.test"}
+        namespaces = {"collector": "net:[200]", "listener": "net:[200]", "expected": "net:[200]"}
+        binding = {"schema": "tier0-cdp-binding/v1", "endpoint": request["cdp"], "listener_pid": 100,
+                   "platform": "linux", "network_namespaces": namespaces}
+        snapshot = {"web_contents_id": 7, "url": "https://meeting.test/webrtc/", "origin": "https://meeting.test",
+                    "main_process": {**process, "creation_time_ms": 10000},
+                    "renderer_process": {"pid": 200, "start_id": "20", "executable": "/opt/welink/electron",
+                                         "uid": 1000, "network_namespace": "net:[200]", "creation_time_ms": 20000},
+                    "main_frame": {"id": "frame-1", "loader_id": "loader-1", "url": "https://meeting.test/webrtc/"}}
+        observations = {"target_id": target_id, "network_namespaces": namespaces,
+                        "transport": "electron-main-inspector/webContents.debugger",
+                        "electron_web_contents_id": 7,
+                        "target_binding": {"inspector_target_id": target_id, "inspector_target_type": "node",
+                                           "inspector_url": "file:///opt/welink/main.js",
+                                           "inspector_websocket_url": "ws://127.0.0.1:9229/" + target_id,
+                                           "debugger_cleanup": {"attached_by_collector": True,
+                                                                "object_group_released": True, "detached": True},
+                                           "before": snapshot, "after": copy.deepcopy(snapshot)}}
+        receipt = {"client": "linux", "files": {"request.json": "synthetic", "cdp-binding.json": "synthetic"},
+                   "identity": {"process": process}}
+        return request, binding, observations, receipt
+
+    def test_cdp_provenance_electron_valid_and_direct_unchanged(self):
+        request, binding, observations, receipt = self.electron_fixtures()
+        (self.root / "request.json").write_text(json.dumps(request), encoding="utf-8")
+        (self.root / "cdp-binding.json").write_text(json.dumps(binding), encoding="utf-8")
+        validate_cdp_provenance(receipt, self.root, observations)
+        direct = copy.deepcopy(observations)
+        for key in ("transport", "electron_web_contents_id", "target_binding"):
+            direct.pop(key)
+        direct_request = {key: value for key, value in request.items() if key != "electron_web_contents_id"}
+        (self.root / "request.json").write_text(json.dumps(direct_request), encoding="utf-8")
+        validate_cdp_provenance(receipt, self.root, direct)
+
+    def test_cdp_provenance_electron_rejections(self):
+        cases = [
+            ("wrong transport", lambda o, r, q: o.update(transport="direct")),
+            ("webContents mismatch", lambda o, r, q: o.update(electron_web_contents_id=8)),
+            ("request id mismatch", lambda o, r, q: q.update(electron_web_contents_id=8)),
+            ("target id", lambda o, r, q: o["target_binding"].update(inspector_target_id="other")),
+            ("target type", lambda o, r, q: o["target_binding"].update(inspector_target_type="page")),
+            ("socket port", lambda o, r, q: o["target_binding"].update(
+                inspector_websocket_url="ws://127.0.0.1:9230/" + q["target_id"])),
+            ("socket host", lambda o, r, q: o["target_binding"].update(
+                inspector_websocket_url="ws://127.0.0.2:9229/" + q["target_id"])),
+            ("cleanup incomplete", lambda o, r, q: o["target_binding"].update(
+                debugger_cleanup={"attached_by_collector": True, "object_group_released": True, "detached": False})),
+            ("no target binding", lambda o, r, q: o.pop("target_binding")),
+            ("main pid", lambda o, r, q: o["target_binding"]["before"]["main_process"].update(pid=101)),
+            ("main start", lambda o, r, q: o["target_binding"]["before"]["main_process"].update(start_id="11")),
+            ("main executable", lambda o, r, q: o["target_binding"]["before"]["main_process"].update(
+                executable="/opt/other")),
+            ("renderer pid", lambda o, r, q: o["target_binding"]["before"]["renderer_process"].update(pid=100)),
+            ("renderer image", lambda o, r, q: o["target_binding"]["before"]["renderer_process"].update(
+                executable="/opt/other")),
+            ("origin", lambda o, r, q: o["target_binding"]["before"].update(origin="https://unrelated.test")),
+            ("webContents id", lambda o, r, q: o["target_binding"]["before"].update(web_contents_id=8)),
+            ("frame url", lambda o, r, q: o["target_binding"]["before"]["main_frame"].update(
+                url="https://unrelated.test/webrtc/")),
+            ("navigation", lambda o, r, q: o["target_binding"]["after"]["main_frame"].update(loader_id="loader-2")),
+        ]
+        for label, mutate in cases:
+            with self.subTest(label):
+                request, binding, observations, receipt = self.electron_fixtures()
+                mutate(observations, receipt, request)
+                (self.root / "request.json").write_text(json.dumps(request), encoding="utf-8")
+                (self.root / "cdp-binding.json").write_text(json.dumps(binding), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    validate_cdp_provenance(receipt, self.root, observations)
+
+    def test_cdp_provenance_direct_mode_rejects_inspector_claims(self):
+        request, binding, observations, receipt = self.electron_fixtures()
+        request.pop("electron_web_contents_id")
+        (self.root / "request.json").write_text(json.dumps(request), encoding="utf-8")
+        (self.root / "cdp-binding.json").write_text(json.dumps(binding), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            validate_cdp_provenance(receipt, self.root, observations)
+
+    def test_make_request_writes_explicit_inspector_mode(self):
+        import argparse
+        import run_tier0_meeting as runner
+        config = {"max_observation_age_seconds": 300, "meeting_origin": "https://example.invalid",
+                  "clients": {"linux": {"client_id": "linux", "participant_id": "linux-member"},
+                              "windows": {"client_id": "windows", "participant_id": "windows-member"}}}
+        ledger = {"run_id": "regression-only", "config": config, "clients": {}}
+        for name in config["clients"]:
+            identity = {key: name + "-" + key for key in IDENTITY_FIELDS}
+            identity.update(client_id=name, run_id=ledger["run_id"], observed_at=time.time() - 5,
+                            process={"pid": 123, "start_id": name + "-start", "executable_sha256": name + "-image"},
+                            client_config_sha256=client_config_hash(config, name))
+            ledger["clients"][name] = {"availability": "online", "observation": identity}
+        args = argparse.Namespace(collector="cdp", cdp="http://127.0.0.1:9229", target_id="target-1",
+                                   seconds=5, electron_web_contents_id=7, hwnd=None)
+        request = runner.make_request(ledger, "linux", args)
+        self.assertEqual(request["electron_web_contents_id"], 7)
+        self.assertEqual(request["schema"], runner.REQUEST_SCHEMA)
+        with self.assertRaisesRegex(ValueError, "Linux"):
+            runner.make_request(ledger, "windows", args)
+        with self.assertRaises(ValueError):
+            runner.make_request(ledger, "linux", argparse.Namespace(**{**vars(args), "electron_web_contents_id": 0}))
+        plain = runner.make_request(ledger, "linux", argparse.Namespace(**{**vars(args), "electron_web_contents_id": None}))
+        self.assertNotIn("electron_web_contents_id", plain)
+
+    def test_sdk_filetime_matches_actual_windows_conversion(self):
+        import run_tier0_meeting as runner
+        observation = {"client_id": "linux", "run_id": "regression-only", "boot_id": "boot", "host": "host",
+                       "build_sha256": "b", "source_sha256": "s", "devices_sha256": "d",
+                       "client_config_sha256": "c", "observed_at": 1,
+                       "process": {"pid": 36820, "start_id": "2026-11-30T04:20:10.0625998Z",
+                                   "executable_sha256": "x"}}
+        path = self.root / "observation.json"
+        path.write_text(json.dumps(observation), encoding="utf-8")
+        result = runner.sdk_filetime(path)
+        self.assertEqual(result["sdk_pid"], 36820)
+        self.assertEqual(result["sdk_creation_file_time_utc"], 134404860100625998)
+        for bad in ("12345", "2026-11-30T04:20:10.062599Z", "2026-13-40T04:20:10.0625998Z"):
+            observation["process"]["start_id"] = bad
+            path.write_text(json.dumps(observation), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                runner.sdk_filetime(path)
+
+    def test_receiver_capture_files_binds_receipt_to_own_artifacts(self):
+        import run_tier0_meeting as runner
+        stem = "ps-steam-rx-" + "0123456789abcdef" * 2
+        directory = str(self.root).replace("\\", "/")
+        wav = self.root / (stem + ".wav")
+        wav.write_bytes(b"synthetic-wav")
+        (self.root / (stem + ".stop")).write_bytes(b"")
+        (self.root / (stem + ".outer.json")).write_text("{}", encoding="utf-8")
+        receipt_path = self.root / (stem + ".json")
+        receipt_path.write_text("{}", encoding="utf-8")
+        worker = {"media": {"wavPath": directory + "/" + stem + ".wav",
+                            "stopPath": directory + "/" + stem + ".stop",
+                            "wavSha256": file_hash(wav), "wavBytes": len(b"synthetic-wav")}}
+        resolved, outer, captured, stop = runner.receiver_capture_files(receipt_path, worker)
+        self.assertEqual((resolved, captured, stop),
+                         (receipt_path.resolve(), wav, self.root / (stem + ".stop")))
+        self.assertEqual(outer.name, stem + ".outer.json")
+        rejections = [
+            ("foreign wav", {"wavPath": directory + "/ps-steam-rx-other.wav"}),
+            ("foreign stop", {"stopPath": directory + "/other.stop"}),
+            ("hash", {"wavSha256": "0" * 64}),
+            ("bytes", {"wavBytes": 999}),
+        ]
+        for label, patch in rejections:
+            with self.subTest(label):
+                with self.assertRaises(ValueError):
+                    runner.receiver_capture_files(receipt_path, {"media": {**worker["media"], **patch}})
+        (self.root / (stem + ".outer.json")).unlink()
+        with self.assertRaises(ValueError):
+            runner.receiver_capture_files(receipt_path, worker)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1000,7 +1535,9 @@ def main():
     sub.add_parser("self-test", help="Synthetic logic regression only; no live/client/media operations")
     args = parser.parse_args()
     if args.command == "self-test":
-        suite = unittest.defaultTestLoader.loadTestsFromTestCase(EvidenceRegressions)
+        suite = unittest.TestSuite()
+        for case in (EvidenceRegressions, FormalInterfaceRegressions):
+            suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
         result = unittest.TextTestRunner(verbosity=2).run(suite)
         print(json.dumps({"scope": "synthetic-regression-only", "tests": result.testsRun,
                           "passed": result.wasSuccessful(), "meetingPassedEndToEnd": False,

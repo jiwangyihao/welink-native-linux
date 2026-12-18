@@ -22,7 +22,7 @@ const image = path.join(root, 'releases', release, 'image');
 const alternateImage = path.join(root, 'releases', release + '-routing-fixture', 'image');
 assert.deepEqual(forVendor(JSON.parse(fs.readFileSync(path.join(image, 'resources/app/package.json'), 'utf8'))), product);
 assert.equal(parseBuild(JSON.parse(fs.readFileSync(path.join(image, 'resources/app/native/build.json'), 'utf8')).build).version, identity.version);
-const desktopId = product.id === 'hit' ? 'hit-welink-native.desktop' : product.packageName + '.desktop';
+const desktopId = product.packageName + '.desktop';
 const installer = path.join(root, 'install_desktop.py');
 const output = path.join(root, 'evidence');
 const results = { urls: [], startup: [], opacity: [], teardown: [], boundaries: [
@@ -66,6 +66,9 @@ function install(home, selectedImage = image) {
   }
   const desktop = path.join(home, '.local/share/applications', desktopId);
   const text = fs.readFileSync(desktop, 'utf8');
+  assert(text.split('\n').includes('Name=' + product.vendorProduct));
+  assert(text.split('\n').includes('Name[zh_CN]=' + product.vendorProduct));
+  assert.match(text, /^Icon=.*\/pedestal\/resources\/icon\/app\.ico$/m);
   assert.match(text, /^Exec=\/bin\/bash -- .* %u$/m);
   assert.match(text, /^MimeType=x-scheme-handler\/hwwelink;x-scheme-handler\/hwwemeeting;x-scheme-handler\/cloudlink;$/m);
   return { env, desktop, launcher: path.join(home, '.local/bin', product.stateName), profile: env.WELINK_NATIVE_PROFILE_DIR };
