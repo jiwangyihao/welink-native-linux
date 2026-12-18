@@ -97,7 +97,7 @@
       "Depends": "comerr-dev, libgssapi-krb5-2 (= 1.21.3-5+deb13u1), libgssrpc4t64 (= 1.21.3-5+deb13u1), libk5crypto3 (= 1.21.3-5+deb13u1), libkadm5clnt-mit12 (= 1.21.3-5+deb13u1), libkadm5srv-mit12 (= 1.21.3-5+deb13u1), libkrb5-3 (= 1.21.3-5+deb13u1)",
       "Filename": "pool/main/k/krb5/krb5-multidev_1.21.3-5+deb13u1_i386.deb",
       "SHA256": "5979e4d89ed2b8e46817ffe0601e2434be6dbf34c2147c967b920917d02e31a3",
-      "url": "https://deb.debian.org/debian-security/pool/updates/main/k/krb5/krb5-multidev_1.21.3-5+deb13u1_i386.deb"
+      "url": "https://snapshot.debian.org/file/9d43ed20558e42afc917e2a91073a63c7a75bc8f"
     },
     {
       "Package": "libacl1",
@@ -232,7 +232,7 @@
       "Depends": "libc6 (>> 2.41), libc6 (<< 2.42)",
       "Filename": "pool/main/g/glibc/libc-dev-bin_2.41-12+deb13u4_i386.deb",
       "SHA256": "71fdf88ebc96e306c23ac7e248f43135ec213df20c93641fcaeb65bb527a7e17",
-      "url": "https://deb.debian.org/debian/pool/main/g/glibc/libc-dev-bin_2.41-12+deb13u4_i386.deb"
+      "url": "https://snapshot.debian.org/file/fda0f57b9fb9d4b69260af5efa0481957656e65f"
     },
     {
       "Package": "libc6",
@@ -241,7 +241,7 @@
       "Depends": "libgcc-s1",
       "Filename": "pool/main/g/glibc/libc6_2.41-12+deb13u4_i386.deb",
       "SHA256": "67bb4b54cf4bb6a380449dfa1852cd9135659f85360caa0e41d312f4b30e573a",
-      "url": "https://deb.debian.org/debian/pool/main/g/glibc/libc6_2.41-12+deb13u4_i386.deb"
+      "url": "https://snapshot.debian.org/file/f42d4bab5dd288836fd5f9edbe249a365d867b5c"
     },
     {
       "Package": "libc6-dev",
@@ -608,7 +608,7 @@
       "Depends": "libkrb5-3 (= 1.21.3-5+deb13u1), libc6 (>= 2.38), libcom-err2 (>= 1.43.9), libk5crypto3 (>= 1.20), libkrb5support0 (= 1.21.3-5+deb13u1)",
       "Filename": "pool/main/k/krb5/libgssapi-krb5-2_1.21.3-5+deb13u1_i386.deb",
       "SHA256": "d211e7815c8c7343936ad32920fab5eb476b606d868451f978fc995e305751db",
-      "url": "https://deb.debian.org/debian-security/pool/updates/main/k/krb5/libgssapi-krb5-2_1.21.3-5+deb13u1_i386.deb"
+      "url": "https://snapshot.debian.org/file/a79e790470a852f55740bf62da44d0cf67ee8f3e"
     },
     {
       "Package": "libgssrpc4t64",
@@ -617,7 +617,7 @@
       "Depends": "libc6 (>= 2.34), libgssapi-krb5-2 (>= 1.17)",
       "Filename": "pool/main/k/krb5/libgssrpc4t64_1.21.3-5+deb13u1_i386.deb",
       "SHA256": "d0b2b34843628c2a1362125129bcf420222f996418018916f8551284dd4c5a19",
-      "url": "https://deb.debian.org/debian-security/pool/updates/main/k/krb5/libgssrpc4t64_1.21.3-5+deb13u1_i386.deb"
+      "url": "https://snapshot.debian.org/file/7a37fef077ca5815ee741451a2629d54b581fdf0"
     },
     {
       "Package": "libhogweed6t64",
@@ -707,7 +707,7 @@
       "Depends": "libc6 (>= 2.38), libkrb5support0 (= 1.21.3-5+deb13u1)",
       "Filename": "pool/main/k/krb5/libk5crypto3_1.21.3-5+deb13u1_i386.deb",
       "SHA256": "2b7baf4667e5e090eadf8bb039973ab553989b464d1dba04c0c2b2c78d988c1c",
-      "url": "https://deb.debian.org/debian-security/pool/updates/main/k/krb5/libk5crypto3_1.21.3-5+deb13u1_i386.deb"
+      "url": "https://snapshot.debian.org/file/d11352a4f5d057cfbe2230831a9ce879ad59e752"
     },
     {
       "Package": "libkadm5clnt-mit12",
@@ -725,7 +725,7 @@
       "Depends": "libc6 (>= 2.38), libcom-err2 (>= 1.43.9), libgssapi-krb5-2 (>= 1.6.dfsg.2), libgssrpc4t64 (>= 1.6.dfsg.2), libk5crypto3 (>= 1.6.dfsg.2), libkdb5-10t64 (>= 1.21.3), libkrb5-3 (>= 1.15~beta1), libkrb5support0 (= 1.21.3-5+deb13u1)",
       "Filename": "pool/main/k/krb5/libkadm5srv-mit12_1.21.3-5+deb13u1_i386.deb",
       "SHA256": "ce56821411042ea938113c86505cc8271c89f93967cf0a97e7cee64dceabe000",
-      "url": "https://deb.debian.org/debian-security/pool/updates/main/k/krb5/libkadm5srv-mit12_1.21.3-5+deb13u1_i386.deb"
+      "url": "https://snapshot.debian.org/file/e221370de0d54260ffae2701cece30144163017c"
     },
     {
       "Package": "libkdb5-10t64",
@@ -734,7 +734,7 @@
       "Depends": "libc6 (>= 2.38), libcom-err2 (>= 1.43.9), libgssrpc4t64 (>= 1.7dfsg~alpha1), libk5crypto3 (>= 1.20), libkrb5-3 (>= 1.14+dfsg), libkrb5support0 (= 1.21.3-5+deb13u1)",
       "Filename": "pool/main/k/krb5/libkdb5-10t64_1.21.3-5+deb13u1_i386.deb",
       "SHA256": "94e10e925edb0236eee7db50f204720dfee0def69f5317e279cc0f25dd7389fc",
-      "url": "https://deb.debian.org/debian-security/pool/updates/main/k/krb5/libkdb5-10t64_1.21.3-5+deb13u1_i386.deb"
+      "url": "https://snapshot.debian.org/file/973a810b167fcbe40235dcd9297d2f7ba1ea9f72"
     },
     {
       "Package": "libkeyutils1",
@@ -752,7 +752,7 @@
       "Depends": "libkrb5support0 (= 1.21.3-5+deb13u1), libc6 (>= 2.38), libcom-err2 (>= 1.43.9), libk5crypto3 (>= 1.20), libkeyutils1 (>= 1.5.9), libssl3t64 (>= 3.0.0)",
       "Filename": "pool/main/k/krb5/libkrb5-3_1.21.3-5+deb13u1_i386.deb",
       "SHA256": "baae87f24ca36525bd20ae079d5de349ab2df1cce066e4c952cfd50934f6e179",
-      "url": "https://deb.debian.org/debian-security/pool/updates/main/k/krb5/libkrb5-3_1.21.3-5+deb13u1_i386.deb"
+      "url": "https://snapshot.debian.org/file/cc03a3378cb8a3ffea4c8b0d760f5026254f58a9"
     },
     {
       "Package": "libkrb5-dev",
@@ -761,7 +761,7 @@
       "Depends": "krb5-multidev (= 1.21.3-5+deb13u1)",
       "Filename": "pool/main/k/krb5/libkrb5-dev_1.21.3-5+deb13u1_i386.deb",
       "SHA256": "24c8e91a0c25145faec87685cf16328c8d5afc0d4a370506c120da428abd4a83",
-      "url": "https://deb.debian.org/debian-security/pool/updates/main/k/krb5/libkrb5-dev_1.21.3-5+deb13u1_i386.deb"
+      "url": "https://snapshot.debian.org/file/2318e185cce72057e9b9bc5e15b98d1d0c4efeff"
     },
     {
       "Package": "libkrb5support0",
@@ -770,7 +770,7 @@
       "Depends": "libc6 (>= 2.38)",
       "Filename": "pool/main/k/krb5/libkrb5support0_1.21.3-5+deb13u1_i386.deb",
       "SHA256": "d48c9a178c6d123f30cb8721913553a755ceb8d0b30e280115aa14c35e300772",
-      "url": "https://deb.debian.org/debian-security/pool/updates/main/k/krb5/libkrb5support0_1.21.3-5+deb13u1_i386.deb"
+      "url": "https://snapshot.debian.org/file/efde8d83cc255b903a54278db913e1ecc6205682"
     },
     {
       "Package": "libldap-dev",
@@ -1202,7 +1202,7 @@
       "Depends": "libssl3t64 (= 3.5.7-1~deb13u3)",
       "Filename": "pool/updates/main/o/openssl/libssl-dev_3.5.7-1~deb13u3_i386.deb",
       "SHA256": "a78cd670a342b73ef4015361c1343f6b82da046c287057d7f0ddbf7ba996ca1b",
-      "url": "https://deb.debian.org/debian-security/pool/updates/main/o/openssl/libssl-dev_3.5.7-1~deb13u3_i386.deb"
+      "url": "https://snapshot.debian.org/file/e5bbb87e293163a3c56fd5c8f4c84416b50d1a3f"
     },
     {
       "Package": "libssl3t64",
@@ -1211,7 +1211,7 @@
       "Depends": "libc6 (>= 2.38), libzstd1 (>= 1.5.5), zlib1g (>= 1:1.1.4), openssl-provider-legacy",
       "Filename": "pool/updates/main/o/openssl/libssl3t64_3.5.7-1~deb13u3_i386.deb",
       "SHA256": "c6988eab4110e14aa7306a9b32356bc9b699f7f657acdc0211a458f6d91819b5",
-      "url": "https://deb.debian.org/debian-security/pool/updates/main/o/openssl/libssl3t64_3.5.7-1~deb13u3_i386.deb"
+      "url": "https://snapshot.debian.org/file/9caf1edfa23491fc4a297df80fd9633945bb612b"
     },
     {
       "Package": "libstdc++6",
@@ -1300,7 +1300,7 @@
       "Depends": "libc6 (>= 2.38), libevent-2.1-7t64 (>= 2.1.8-stable), libssl3t64 (>= 3.4.0)",
       "Filename": "pool/updates/main/u/unbound/libunbound8_1.26.2-0+deb13u1_i386.deb",
       "SHA256": "9a20a8e48b9a71b24636f185e5f13da2fd33fc72bd84b7894682e26baa1dad6c",
-      "url": "https://deb.debian.org/debian-security/pool/updates/main/u/unbound/libunbound8_1.26.2-0+deb13u1_i386.deb"
+      "url": "https://snapshot.debian.org/file/d11a9b885e2dd7d2ff74f43c3c805feda37d433e"
     },
     {
       "Package": "libunistring5",
@@ -1611,7 +1611,7 @@
       "Depends": "libc6 (>= 2.4), libssl3t64 (>= 3.0.3)",
       "Filename": "pool/updates/main/o/openssl/openssl-provider-legacy_3.5.7-1~deb13u3_i386.deb",
       "SHA256": "7dac484c67af83be8f86977aeeed2210606b1e26740a3342a64f79c3287aaa4d",
-      "url": "https://deb.debian.org/debian-security/pool/updates/main/o/openssl/openssl-provider-legacy_3.5.7-1~deb13u3_i386.deb"
+      "url": "https://snapshot.debian.org/file/282fa8ecfd9169c6990be07f5cfa09d053461419"
     },
     {
       "Package": "pkgconf",
@@ -1721,7 +1721,7 @@
       "Depends": "debconf (>= 0.5) | debconf-2.0",
       "Filename": "pool/main/t/tzdata/tzdata_2026c-0+deb13u1_all.deb",
       "SHA256": "813b9bbbe14ccda2b24617b8bade0ade4d745957e75921766c153d249886bd4c",
-      "url": "https://deb.debian.org/debian/pool/main/t/tzdata/tzdata_2026c-0+deb13u1_all.deb"
+      "url": "https://snapshot.debian.org/file/9c2e07379105bdab1bc4dd64d9bdc22180e94850"
     },
     {
       "Package": "uuid-dev",

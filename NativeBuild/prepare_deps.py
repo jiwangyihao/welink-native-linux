@@ -1,16 +1,72 @@
 #!/usr/bin/env python3
 """Extract the locked Debian ia32 build dependencies without installing packages."""
 import argparse
+import datetime
+import email.utils
+import http.client
 import json
 from pathlib import Path
 import re
 import subprocess
 import tarfile
+import sys
+import time
+import urllib.error
 
 from acquire import digest, download, tree_inventory
 
 
 LOCK = Path(__file__).with_name("dependencies.lock.json")
+TRANSIENT_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
+MAX_DOWNLOAD_ATTEMPTS = 5
+MAX_RETRY_DELAY = 30.0
+
+
+def _retry_delay(error, attempt):
+    default = min(float(2 ** attempt), MAX_RETRY_DELAY)
+    headers = getattr(error, "headers", None)
+    retry_after = headers.get("Retry-After") if headers else None
+    if not retry_after:
+        return default
+    retry_after = retry_after.strip()
+    try:
+        delay = float(retry_after)
+    except ValueError:
+        try:
+            target = email.utils.parsedate_to_datetime(retry_after)
+        except (TypeError, ValueError):
+            return default
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=datetime.timezone.utc)
+        delay = target.timestamp() - time.time()
+    return max(1.0, min(delay, MAX_RETRY_DELAY))
+
+
+def download_package(url, destination, expected, attempts=MAX_DOWNLOAD_ATTEMPTS, sleep=time.sleep):
+    for attempt in range(1, attempts + 1):
+        try:
+            return download(url, destination, expected)
+        except urllib.error.HTTPError as error:
+            if error.code not in TRANSIENT_HTTP_STATUS or attempt >= attempts:
+                raise
+            delay = _retry_delay(error, attempt)
+            print(f"retrying {destination.name} after HTTP {error.code} in {delay:.1f}s ({attempt}/{attempts})",
+                  file=sys.stderr, flush=True)
+            sleep(delay)
+        except (http.client.IncompleteRead, TimeoutError) as error:
+            if attempt >= attempts:
+                raise
+            delay = min(float(2 ** attempt), MAX_RETRY_DELAY)
+            print(f"retrying {destination.name} after {type(error).__name__} in {delay:.1f}s ({attempt}/{attempts})",
+                  file=sys.stderr, flush=True)
+            sleep(delay)
+        except urllib.error.URLError as error:
+            if not isinstance(error.reason, TimeoutError) or attempt >= attempts:
+                raise
+            delay = min(float(2 ** attempt), MAX_RETRY_DELAY)
+            print(f"retrying {destination.name} after URLError(TimeoutError) in {delay:.1f}s ({attempt}/{attempts})",
+                  file=sys.stderr, flush=True)
+            sleep(delay)
 
 
 def prepare(prefix, lock_path=LOCK, archives=None):
@@ -53,7 +109,7 @@ def prepare(prefix, lock_path=LOCK, archives=None):
         if name in names or record["Architecture"] not in ("i386", "all"):
             raise RuntimeError(f"Duplicate or wrong-architecture package: {name}")
         names.add(name)
-        archive = download(record["url"], archives / Path(record["Filename"]).name, record["SHA256"])
+        archive = download_package(record["url"], archives / Path(record["Filename"]).name, record["SHA256"])
         control = subprocess.check_output(["dpkg-deb", "--field", str(archive)], text=True)
         fields = dict(line.split(": ", 1) for line in control.splitlines()
                       if ": " in line and not line[0].isspace())
