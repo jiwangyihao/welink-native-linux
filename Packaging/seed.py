@@ -85,6 +85,49 @@ def image_identity(image, selected=None):
     return parsed
 
 
+def bundle_image(image, output, source_commit, product=None):
+    """Stage a finalized image without changing the publisher's files or modes."""
+    image = Path(image).resolve()
+    target = Path(output) / "image"
+    if target.resolve().is_relative_to(image):
+        raise ValueError("Package output must be outside the input image")
+    if not re.fullmatch(r"[0-9a-f]{40}", source_commit):
+        raise ValueError("Require the committed public source identity")
+    parsed = image_identity(image, product)
+    require_graphics_policy(json.loads((image / "resources/app/native/build.json").read_bytes()))
+    for name in ("chrome-sandbox", "electron", "resources/app/native/launch-welink",
+                 "LICENSE", "LICENSES.chromium.html"):
+        path = image / name
+        if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+            raise ValueError("Missing or invalid native image file: " + name)
+    if not any(p.is_file() for p in (image / "resources/app/native/licenses").rglob("*")):
+        raise ValueError("Missing native license notices")
+    target.mkdir(parents=True)
+    for source in image.rglob("*"):
+        name = source.relative_to(image).as_posix()
+        dest = target / relative(name)
+        _reject_bundled_graphics(name)
+        if source.is_symlink():
+            link = link_target(name, os.readlink(source))
+            if not source.resolve(strict=True).is_relative_to(image):
+                raise ValueError("Image symlink escapes image: " + name)
+            dest.symlink_to(link)
+        elif source.is_dir():
+            dest.mkdir(mode=0o755)
+        elif source.is_file():
+            mode = stat.S_IMODE(source.stat().st_mode)
+            if mode not in (0o644, 0o755) and not (name == "chrome-sandbox" and mode == 0o4755):
+                raise ValueError("Unexpected image permissions: " + name)
+            shutil.copyfile(source, dest)
+            dest.chmod(mode)
+        else:
+            raise ValueError("Special image entry: " + name)
+    for name in ("electron", "launch-welink", "chrome-sandbox"):
+        if not (target / name).is_file() or not (target / name).stat().st_mode & stat.S_IXUSR:
+            raise ValueError("Missing native executable: " + name)
+    return {"version": parsed["version"], "build": parsed["product"]["buildPrefix"] + "-" + parsed["version"]}
+
+
 def create(image, inputs, output, source_commit, product=None):
     """Only a publisher runs this; output contains no complete proprietary inputs."""
     image, inputs, output = (Path(p).resolve() for p in (image, inputs, output))

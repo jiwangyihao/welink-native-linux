@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Per-user installation from a packaged, precompiled, hash-locked image recipe.
+"""Activate a bundled native image or install a legacy hash-locked recipe.
 
 Activation migrates only existing profile-owned autostart entries in the user's
 active XDG configuration, preserving disabled state and unrelated integration.
@@ -25,7 +25,9 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 import seed
 sys.path.insert(0, str(ROOT / "tools"))
-from acquire_image_inputs import add_input_arguments, prepare_image_inputs
+BUNDLED = os.path.lexists(ROOT / "image")
+if not BUNDLED and (seed.TOOLS / "acquire_image_inputs.py").is_file():
+    from acquire_image_inputs import add_input_arguments, prepare_image_inputs
 import native_product
 from native_product import assert_profile_product
 
@@ -95,6 +97,12 @@ def installed_image(launcher, install, product, *, target=None, profile=None, ap
     if len(entries) != 1 or len(entries[0]) != 1:
         raise RuntimeError("无法识别已有原生启动器。")
     image = Path(entries[0][0])
+    if BUNDLED and image == ROOT / "image" and not apm:
+        from install_desktop import launcher_text
+        if (not info.st_mode & stat.S_IXUSR or info.st_mode & 0o022 or
+                text != launcher_text(image, profile, True, product=product)):
+            raise RuntimeError("包内启动器或资料路径已被修改，拒绝覆盖。")
+        return image, (target or seed.image_identity(image, product["id"]))["revision"]
     if (image.parent.parent != install or image.name != "image" or str(image) != entries[0][0]
             or image.resolve() != image):
         raise RuntimeError("已有启动器指向不同安装根目录，拒绝自动迁移。")
@@ -205,6 +213,8 @@ def activate(home, profile, launcher, image, apm, previous, product):
             raise RuntimeError("当前 WeLink 仍在运行；未改动会话，请正常退出后重试。")
         command = [sys.executable, "-I", str(ROOT / "tools/install_desktop.py"), "--image", str(image),
                    "--home", str(home), "--profile", str(profile), "--preserve-defaults"]
+        if image == ROOT / "image":
+            command.append("--direct-launch")
         if apm:
             command += ["--apm-package", apm]
         elif (ROOT == Path('/opt/apps') / product['packageName'] / 'files' and
@@ -247,6 +257,34 @@ def activate(home, profile, launcher, image, apm, previous, product):
             raise RuntimeError("未生成实际桌面启动器。")
     finally:
         os.close(gate)
+
+
+def bundled_setup(args):
+    image = ROOT / "image"
+    if image.resolve(strict=True) != image:
+        raise RuntimeError("包内镜像不能经过符号链接。")
+    target = seed.image_identity(image, args.product)
+    product = target["product"]
+    if ROOT.parent.parent == Path("/opt/apps") and ROOT.parent.name != product["packageName"]:
+        raise RuntimeError("包内镜像与安装路径的产品不匹配。")
+    home, install, profile, launcher, apm = context(product)
+    if apm:
+        raise RuntimeError("原生系统包不能使用 APM 资料或沙箱。")
+    sandbox = image / "chrome-sandbox"
+    info = sandbox.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o4755 or
+            seed.digest(sandbox) != "0e92e9a238217c5b66227b9bb34b216839d0bdb0e7e88fdb5d0ed679cf483aae"):
+        raise RuntimeError("包内沙箱损坏或权限错误，请通过系统包管理器修复。")
+    if (not os.access(image / "electron", os.X_OK) or not os.access(image / "launch-welink", os.X_OK) or
+            (image / "launch-welink").resolve() != image / "resources/app/native/launch-welink"):
+        raise RuntimeError("包内镜像缺少有效的启动程序。")
+    previous = installed_image(launcher, install, product, target=target, profile=profile)
+    if previous and (previous[0] == image or (previous[1] is not None and previous[1] > target["revision"])):
+        install_product_icon(home, previous[0], product, apm, reuse=True)
+        return launcher
+    install_product_icon(home, image, product, apm)
+    activate(home, profile, launcher, image, apm, previous, product)
+    return launcher
 
 
 def setup(args):
@@ -367,10 +405,13 @@ def gui_setup(args):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    add_input_arguments(parser)
-    parser.set_defaults(input_lock=None)
-    parser.add_argument("--product", choices=tuple(seed.PRODUCTS), help="Require this product; the installed recipe always determines identity")
-    parser.add_argument("--cache", type=Path, help="hash-checked upstream archive cache")
+    if not BUNDLED:
+        if not (seed.TOOLS / "acquire_image_inputs.py").is_file():
+            parser.error("缺少包内镜像，请通过系统包管理器修复。")
+        add_input_arguments(parser)
+        parser.set_defaults(input_lock=None)
+        parser.add_argument("--cache", type=Path, help="hash-checked upstream archive cache")
+    parser.add_argument("--product", choices=tuple(seed.PRODUCTS), help="Require this product")
     parser.add_argument("--no-launch", action="store_true", help="prepare and activate without opening the application")
     parser.add_argument("--no-gui", action="store_true", help="use terminal output and explicit upstream consent")
     parser.add_argument("application_args", nargs=argparse.REMAINDER)
@@ -380,7 +421,7 @@ def main():
     signal.signal(signal.SIGTERM, canceled)
     graphical = not args.no_gui and bool(os.environ.get("DISPLAY")) and shutil.which("zenity")
     try:
-        launcher = gui_setup(args) if graphical else setup(args)
+        launcher = bundled_setup(args) if BUNDLED else (gui_setup(args) if graphical else setup(args))
         if not args.no_launch:
             forwarded = args.application_args
             if forwarded and forwarded[0] == "--":

@@ -12,6 +12,7 @@ import shutil
 import shlex
 import stat
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -77,6 +78,61 @@ class SeedTests(unittest.TestCase):
         seed.materialize(self.output, self.inputs, destination, manifest, sandbox,
                          lambda _: None, namespace_sandbox=True)
         return destination
+
+    def complete_image(self):
+        self.put(self.image / "electron", b"runtime", 0o755)
+        self.put(self.image / "LICENSE", b"runtime terms")
+        self.put(self.image / "LICENSES.chromium.html", b"Chromium notices")
+        self.put(self.image / "resources/app/native/licenses/NOTICE", b"native terms")
+        (self.image / "resources/app/native/licenses").chmod(0o700)
+
+    def test_bundled_deb_is_complete_and_needs_no_installer(self):
+        self.complete_image()
+        mode = 0o4755 if self.PRODUCT == "hit" else 0o755
+        (self.image / "chrome-sandbox").chmod(mode)
+        subprocess.run([sys.executable, build_deb.__file__, "--bundle-image", "--image", self.image,
+                        "--product", self.PRODUCT, "--output", self.output, "--source-commit", "a" * 40],
+                       check=True, stdout=subprocess.PIPE)
+        self.assertEqual(stat.S_IMODE((self.image / "chrome-sandbox").stat().st_mode), mode)
+        deb, = self.output.glob("*.deb")
+        package = self.product["packageName"]
+        files = f"./opt/apps/{package}/files"
+        control = subprocess.check_output(["dpkg-deb", "-f", deb], text=True)
+        build_deb.require_graphics_dependencies(control)
+        self.assertNotRegex(control, "sudo|pkexec|innoextract|7zip|bootstrap")
+        data = subprocess.check_output(["dpkg-deb", "--fsys-tarfile", deb])
+        with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+            for source in self.image.rglob("*"):
+                entry = archive.getmember(f"{files}/image/{source.relative_to(self.image)}")
+                self.assertEqual((entry.uid, entry.gid), (0, 0))
+                if source.is_symlink():
+                    self.assertEqual(entry.linkname, os.readlink(source))
+                elif source.is_dir():
+                    self.assertEqual(entry.mode, 0o755)
+                else:
+                    self.assertEqual(archive.extractfile(entry).read(), source.read_bytes())
+                    expected = 0o4755 if source.name == "chrome-sandbox" else stat.S_IMODE(source.stat().st_mode)
+                    self.assertEqual(entry.mode, expected)
+            for name in ("seed.json", "payload", "bin/setup", "tools/acquire.py", "chrome-sandbox"):
+                self.assertNotIn(f"{files}/{name}", archive.getnames())
+            desktop = archive.extractfile(f"./opt/apps/{package}/entries/applications/{package}.desktop").read().decode()
+            self.assertIn(f"Exec={files[1:]}/bin/launch %u\n", desktop)
+            self.assertEqual(archive.getmember(f"{files}/bin/launch").mode, 0o755)
+        postinst = subprocess.check_output(["dpkg-deb", "-I", deb, "postinst"], text=True)
+        self.assertIn(f"chmod 4755 {files[1:]}/image/chrome-sandbox", postinst)
+
+    def test_bundle_rejects_symlinked_sandbox_and_missing_notices(self):
+        self.complete_image()
+        sandbox = self.image / "chrome-sandbox"
+        sandbox.unlink()
+        sandbox.symlink_to("electron")
+        with self.assertRaisesRegex(ValueError, "chrome-sandbox"):
+            seed.bundle_image(self.image, self.output, "a" * 40)
+        sandbox.unlink()
+        self.put(sandbox, b"sandbox", 0o755)
+        (self.image / "LICENSE").unlink()
+        with self.assertRaisesRegex(ValueError, "LICENSE"):
+            seed.bundle_image(self.image, self.output, "a" * 40)
 
     def test_private_inputs_reconstruct_exact_usable_files(self):
         self.package()
