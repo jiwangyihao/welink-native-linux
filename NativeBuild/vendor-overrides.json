@@ -61,29 +61,6 @@
         ]
       ]
     },
-    "pedestal/config.json": {
-      "baseSha256": "13e0738d0a54d835a2bc8381559dbd8a5411c0d1e5dac09bb440c428d9daa084",
-      "targetSha256": "d30f46df4501a333499ab70fc0ae9cdd7f699072499597842452bf201ab8521c",
-      "targetSize": 29154,
-      "mode": 420,
-      "literalBytes": 15,
-      "operations": [
-        [
-          "copy",
-          0,
-          20357
-        ],
-        [
-          "data",
-          "Z2V0VGVuYW50SW5mbyIs"
-        ],
-        [
-          "copy",
-          20416,
-          8782
-        ]
-      ]
-    },
     "pedestal/contact/js/contact.js": {
       "baseSha256": "4f74ab8a1bcc15cebffc57fc808e98b0eda0959c23cfcc91cbef88dded23fe02",
       "targetSha256": "f594b5644daa9151171644e2f79c1ddf085fdf8ab747119ad9331d5fa209aa41",

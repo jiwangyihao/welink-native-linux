@@ -43,10 +43,18 @@ function checkImage(appRoot) {
   }
   for (const notice of ['licenses/json-c/COPYING', 'licenses/sqlite3mc/LICENSE', 'licenses/sqlite3mc/NOTICES',
     'provenance/native-deps.packages.json']) assert.ok(fs.statSync(path.join(nativeRoot, notice)).isFile(), notice);
-  if (fs.existsSync(path.join(appRoot, 'plugin/contact/dist/js/994.chunk.js'))) {
-    // Ordinary contact is a federated plugin, not pedestal/config.json. Execute
-    // its actual conditional registration, without invoking account services.
-    const source = fs.readFileSync(path.join(appRoot, 'plugin/contact/dist/js/994.chunk.js'), 'utf8');
+  const ordinary = 'plugin/contact/dist/js/994.chunk.js';
+  const federated = fs.existsSync(path.join(appRoot, ordinary));
+  if (!federated) {
+    const config = fs.readFileSync(path.join(appRoot, 'pedestal/config.json'));
+    assert.equal(require('crypto').createHash('sha256').update(config).digest('hex'),
+      '13e0738d0a54d835a2bc8381559dbd8a5411c0d1e5dac09bb440c428d9daa084',
+      'HIT must retain the original configuration, including the ZIP method name');
+  }
+  // A configuration declaration is not an executable registration. Exercise
+  // each actual contact loader without invoking user or synchronization services.
+  for (const relative of federated ? [ordinary] : LOADERS) {
+    const source = fs.readFileSync(path.join(appRoot, relative), 'utf8');
     const acorn = require(process.env.WELINK_TEST_ACORN || 'acorn'), candidates = [];
     function visit(node) {
       if (!node || !node.type) return;
@@ -62,9 +70,6 @@ function checkImage(appRoot) {
     const node = candidates[0], registration = new Function('process', 'return (' + source.slice(node.start, node.end) + ');');
     assert.deepEqual(Object.keys(registration({ platform: 'linux' })), []);
     assert.equal(typeof registration({ platform: 'win32' })['method://contact/syncGabZipFile'], 'function');
-  } else {
-    const config = fs.readFileSync(path.join(appRoot, 'pedestal/config.json'), 'utf8');
-    assert.ok(!config.includes('method://contact/syncGabZipFile'), 'Disabled ZIP registration must not ship on Linux');
   }
 }
 

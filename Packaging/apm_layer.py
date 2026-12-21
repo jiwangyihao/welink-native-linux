@@ -72,6 +72,10 @@ def main():
     args = parser.parse_args()
     try:
         count = normalize(sys.stdin.buffer, sys.stdout.buffer, args.core)
+        # tarfile stops at the first end marker. Let dpkg-deb finish writing
+        # record padding and report its decompression status through pipefail.
+        while sys.stdin.buffer.read(65536):
+            pass
     except (ValueError, tarfile.TarError) as error:
         parser.error(str(error))
     print('Normalized APM whiteouts: ' + str(count), file=sys.stderr)
