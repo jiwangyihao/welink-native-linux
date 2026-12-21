@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Standalone image recipes: public binaries plus references to lawful private inputs."""
+import base64
 import hashlib
 import json
 import os
@@ -23,6 +24,7 @@ ELECTRON = frozenset(("electron", "chrome_crashpad_handler", "chrome_100_percent
     "v8_context_snapshot.bin", "libEGL.so", "libGLESv2.so", "libffmpeg.so",
     "libvk_swiftshader.so", "libvulkan.so.1", "vk_swiftshader_icd.json", "version",
     "LICENSE", "LICENSES.chromium.html"))
+SDK_LOG_CATALOG = "resources/app/native/meeting_sdk_log_catalog.js"
 GRAPHICS_RUNTIME_POLICY = "host-gbm-drm-v1"
 HOST_GRAPHICS_LIBRARIES = ("libdrm.so.2", "libgbm.so.1")
 
@@ -60,6 +62,33 @@ def link_target(name, value):
     if Path(value).is_absolute() or target == ".." or target.startswith("../"):
         raise ValueError("Image symlink escapes image: " + name)
     return value
+
+
+def _catalog_patch(provider, catalog):
+    # The JS wrapper and event protocol are ours. Reference the SDK's messages
+    # and tags by offset, including messages whose punctuation is JS-escaped.
+    array = catalog.split(b"const events = ", 1)[-1].split(b";\n", 1)[0]
+    events = json.loads(re.sub(rb",\s*\]$", b"]", array))
+    operations = []
+    cursor = 0
+    for event in events:
+        for value in [*event["tags"], event["text"]]:
+            quoted = json.dumps(value, ensure_ascii=False).encode()
+            start = catalog.index(quoted, cursor) + 1
+            # HRTC spells the full-width colon as a JS Unicode escape.
+            for part in quoted[1:-1].split("：".encode()):
+                offset = provider.find(part)
+                if offset < 0:
+                    raise ValueError("Diagnostic text not found in the supplied HRTC bundle")
+                literal = catalog[cursor:start]
+                operations.append(["data", base64.b64encode(literal).decode("ascii")])
+                operations.append(["copy", offset, len(part)])
+                cursor = start + len(part)
+                start = cursor + len("：".encode())
+    operations.append(["data", base64.b64encode(catalog[cursor:]).decode("ascii")])
+    if not events or apply_patch(provider, operations, len(catalog)) != catalog:
+        raise ValueError("Invalid SDK diagnostic catalog recipe")
+    return operations
 
 
 def public_literal(name):
@@ -167,6 +196,13 @@ def create(image, inputs, output, source_commit, product=None):
             item["source"] = "sandbox"
             shutil.copyfile(source, output / "chrome-sandbox")
             (output / "chrome-sandbox").chmod(0o755)
+        elif name == SDK_LOG_CATALOG:
+            # Older seeds carry this as payload; keep accepting them in load().
+            origin = json.loads((inputs / "image-inputs.lock.json").read_bytes())["hrtc"]["archive"]
+            base = inputs / "providers" / relative(origin)
+            provider = base.read_bytes()
+            item.update(source="providers", path=origin, baseSha256=hashlib.sha256(provider).hexdigest(),
+                        operations=_catalog_patch(provider, source.read_bytes()))
         elif name.startswith("resources/app/native/vendor/") and not public_literal(name):
             origin = name.removeprefix("resources/app/native/vendor/")
             base = inputs / "providers" / relative(origin)
