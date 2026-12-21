@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Parent-run deterministic filesystem/process recovery regressions; no account data."""
-import ast
 import base64
 import fcntl
 import hashlib
@@ -8,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import stat
@@ -219,9 +219,20 @@ class Lifecycle(unittest.TestCase):
         # image. Only the terminal Electron/Gdk executables are fixture programs;
         # the launcher, Python gate and inherited-FD protocol are the real code.
         source = Path(__file__).resolve().parents[1] / 'NativeBuild/assemble_app.py'
-        tree = ast.parse(source.read_text())
-        launcher_text = next(ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.Assign)
-                             and any(isinstance(target, ast.Name) and target.id == 'LAUNCHER' for target in node.targets))
+        with patch.object(sys, 'path', sys.path.copy()):
+            assembly = runpy.run_path(str(source))
+        launcher_text = assembly['LAUNCHER'].replace('@NATIVE_PACKAGE@', self.tx.product['packageName'])
+        # The terminal fixture below is a shell script, not a dynamically linked
+        # ia32 binary. Check its interpreter here; test_assemble_graphics covers
+        # the ELF preflight. Keep both passes through the real launcher and gate.
+        preflight = assembly['HOST_GRAPHICS_PREFLIGHT']
+        self.assertEqual(launcher_text.count(preflight), 1)
+        launcher_text = launcher_text.replace(preflight, '''import os, sys
+from pathlib import Path
+terminal = Path(sys.argv[1]) / 'electron'
+if not terminal.read_bytes().startswith(b'#!/bin/sh\\n') or not os.access('/bin/sh', os.X_OK):
+    raise SystemExit('Invalid lifecycle test executable')
+''')
         native = self.base / 'resources/app/native'
         (native / 'lib/pixbuf-loaders').mkdir(parents=True)
         (native / 'lib/sqlite_plugin.dll.so').write_bytes(b'fixture checker')
