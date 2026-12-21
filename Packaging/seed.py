@@ -200,7 +200,7 @@ def create(image, inputs, output, source_commit, product=None):
             shutil.copyfile(source, output / "chrome-sandbox")
             (output / "chrome-sandbox").chmod(0o755)
         elif name in DERIVED:
-            if product["id"] != "welink" or derive(image, name) != source.read_bytes():
+            if product["id"] not in ("welink", "hit") or derive(image, name) != source.read_bytes():
                 raise ValueError("Unexpected renderer asset: " + name)
             item["source"] = "derived"
         elif name == SDK_LOG_CATALOG:
@@ -282,7 +282,7 @@ def load(root):
             raise ValueError("Unsafe image permissions")
         source = item.get("source")
         if source == "derived" or name in DERIVED:
-            if (source != "derived" or name not in DERIVED or parsed["product"]["id"] != "welink" or
+            if (source != "derived" or name not in DERIVED or parsed["product"]["id"] not in ("welink", "hit") or
                     set(item) != {"source", "sha256", "size", "mode"}):
                 raise ValueError("Invalid renderer recipe: " + name)
             continue

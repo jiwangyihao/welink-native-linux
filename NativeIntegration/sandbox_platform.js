@@ -16,6 +16,7 @@ function sync(operation, args) {
 }
 async function request(operation, args) {
   switch (operation) {
+    case 'update-check': return desktopPlatform.checkUpdate(args.manual);
     case 'window-show': return desktopPlatform.show();
     case 'window-hide': return desktopPlatform.hide();
     case 'window-minimum':

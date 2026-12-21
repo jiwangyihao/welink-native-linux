@@ -75,6 +75,8 @@ if (process.isMainFrame && process.sandboxed && location.protocol === 'file:') {
       ipcRenderer.send('startNetworkChangeListener');
     },
     directories: { appData: paths.profileRoot, userData: paths.userData, logs: paths.logs, exe: paths.execPath },
+    checkUpdate: manual => change('update-check', { manual: manual === true, locale: navigator.language.slice(0, 32) }),
+    tenant: () => ipcRenderer.invoke('welink:desktop-tenant'),
     registry: () => ipcRenderer.invoke('welink:desktop-registry'),
     storage: () => ipcRenderer.invoke('welink:desktop-storage'),
     paths: { appRoot: paths.appRoot, execPath: paths.execPath, certificate: paths.certificate,

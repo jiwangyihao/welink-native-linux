@@ -10,17 +10,28 @@ DERIVED = (
 
 
 def _desktop_runtime(source):
-    # Offsets in the locked viewruntime.js. Move the existing file loader to
-    # its call site and defer the two socket imports until first use.
-    if hashlib.sha256(source).hexdigest() != 'eea080804e73ebd82e509e33bd2e0d0f93f52ac965fa753659f0c3e912d6d008':
+    # Each locked runtime uses a different local for the optional file loader.
+    loader = {
+        'eea080804e73ebd82e509e33bd2e0d0f93f52ac965fa753659f0c3e912d6d008': b'_',
+        '2c47f4803ae1c46fa8ded6ceb9863d23615098b207b1b8f182281bf9a032656a': b'S',
+    }.get(hashlib.sha256(source).hexdigest())
+    if loader is None:
         raise ValueError('Unexpected desktop runtime input')
-    return b''.join((
-        b'((__dirname)=>{\n', source[:14662], b'window.desktopLog', source[14669:50909],
-        source[50919:56856], source[50911:50918], source[56857:90152],
-        b'()=>', source[90152:91388], b'()', source[91388:95484],
-        b'()=>', source[95484:96125], b'()', source[96125:],
-        b'\n})(desktopBootstrap.root+"/pedestal/js");\n',
-    ))
+    if loader == b'S':
+        # HIT also imports a second log4js build for its plugin logger.
+        source = source.replace(b'(r=n(4166))', b'(r=window.desktopLog)')
+    for old, new, count in (
+        (b'a(n(1779)),o=n(5349)', b'a(window.desktopLog),o=n(5349)', 1),
+        (b'var ' + loader + b'=n(9896),', b'var ', 1),
+        (loader + b'.readFile(e,', b'n(9896).readFile(e,', 1),
+        (b'=window.require("net"),', b'=()=>window.require("net"),', 2),
+        (b'f.connect({port:o})', b'f().connect({port:o})', 1),
+        (b'd.createServer()', b'd().createServer()', 1),
+    ):
+        if source.count(old) != count:
+            raise ValueError('Unexpected runtime dependency: ' + repr(old))
+        source = source.replace(old, new)
+    return b'((__dirname)=>{\n' + source + b'\n})(desktopBootstrap.root+"/pedestal/js");\n'
 
 
 def derive(image, name):

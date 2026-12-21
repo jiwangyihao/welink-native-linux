@@ -3,10 +3,11 @@ import shutil
 import sys
 
 
-def assemble(app, integration):
+def _desktop(app, integration):
+    from derived import DERIVED, derive
     events_path = Path('/usr/share/nodejs/events/events.js')
     if not events_path.is_file():
-        raise RuntimeError('Install node-events to build ordinary WeLink (see docs/BUILD.md)')
+        raise RuntimeError('Install node-events to build WeLink (see docs/BUILD.md)')
     native = app / 'native'
     for name in ('sandbox_main', 'sandbox_browser', 'sandbox_preload', 'sandbox_platform',
                  'sandbox_services', 'sandbox_common'):
@@ -15,7 +16,56 @@ def assemble(app, integration):
     html = index.read_text()
     anchor = '<script src="libs/CLBuildInfo.js">'
     if html.count(anchor) != 1:
-        raise ValueError('Unexpected ordinary entry')
+        raise ValueError('Unexpected desktop entry')
+    for name in DERIVED[:2]:
+        (app.parents[1] / name).write_bytes(derive(app.parents[1], name))
+    platform = (native / 'platform.js').read_text()
+    adapter = (native / 'sandbox_platform.js').read_text()
+    platform = (platform[:platform.index("const { failure }")] + adapter +
+                platform[platform.index('let installed'):platform.index('function unpack(')] +
+                platform[platform.index('function report('):platform.index('function onMessage(')] +
+                platform[platform.index('function isLanguage('):])
+    platform = platform.replace("fs, fsPromise: fs.promises, path,\n      spawn: require('child_process').spawn", 'fs, path')
+    platform = platform.replace('module.exports = Object.freeze(platform);',
+                                'window.desktopPlatformAdapter = Object.freeze(platform);')
+    (native / 'desktop_platform.js').write_text('(() => {\n' + platform + '\n})();\n')
+    events = events_path.read_text()
+    (native / 'desktop_events.js').write_text('window.desktopEvents = ((module)=>{\n' + events +
+        '\nreturn module.exports;})({exports:{}});\n')
+    scripts = ''.join(f'<script src="../native/{name}.js"></script>' for name in
+                      ('desktop_events', 'sandbox_browser', 'desktop_languages', 'desktop_platform', 'desktop_runtime'))
+    index.write_text(html.replace(anchor, scripts + anchor))
+    plugin_scripts = ''.join(f'<script src="../../../native/{name}.js"></script>' for name in
+                             ('desktop_events', 'sandbox_browser', 'desktop_languages', 'desktop_runtime'))
+    for page in ('hwaUt/dist/index.html', 'OneWIFI/dist/index.html',
+                 'conference/dist/index.html', 'conference/dist/hwmService.html'):
+        filename = app / 'plugin' / page
+        text = filename.read_text()
+        filename.write_text(text.replace('<script ', plugin_scripts + '<script ', 1))
+
+
+def assemble_hit(app, integration):
+    from hit_pedestal import assemble as pedestal
+    from hit_im import assemble as im
+    from hit_conference import assemble as conference
+    _desktop(app, integration)
+    index = app / 'pedestal/index.html'
+    html = index.read_text()
+    for source, variable, field in [('userConfig', 'CLIENTCONFIG', 'client'),
+                                    ('serverConfig', 'SERVERCONFIG', 'server'),
+                                    ('moduleConfig', 'MODULE_CONFIG', 'modules')]:
+        tag = f'<script src="./resources/config/{source}.js"></script>'
+        if html.count(tag) != 1:
+            raise ValueError('Unexpected HIT configuration: ' + source)
+        html = html.replace(tag, f'<script>window.{variable}=structuredClone(desktopBootstrap.{field});</script>')
+    index.write_text(html)
+    pedestal(app, integration)
+    im(app, integration)
+    conference(app, integration)
+
+
+def assemble(app, integration):
+    _desktop(app, integration)
     startup = app / 'pedestal/js/6302.chunk.js'
     source = startup.read_text()
     failure = "_0x512b98=_0x27b4bb['v'],null==="
@@ -74,37 +124,6 @@ def assemble(app, integration):
     if source.count(salt) != 1:
         raise ValueError('Unexpected database bootstrap')
     database.write_text(source.replace(salt, "_0x49b13b['n']=0x2,desktopPlatform.storage()"))
-    languages = ['const desktopLanguages = {}, wifiLanguages = {};']
-    for name, base in [('desktopLanguages', 'pedestal'), ('wifiLanguages', 'plugin/OneWIFI/dist')]:
-        for code in ('1033', '2052'):
-            languages.append(f'{name}[{code}] = () => Object.assign({{}},')
-            for file in sorted((app / base / 'resources/language' / code).glob('*.js')):
-                languages.append('((module)=>{\n' + file.read_text() + '\nreturn module.exports;})({exports:{}}),')
-            languages.append(');')
-    (native / 'desktop_languages.js').write_text('\n'.join(languages))
-    runtime = (app / 'pedestal/js/viewruntime.js').read_text()
-    # The browser runtime keeps the original local event routing. Resolve optional
-    # native dependencies at the operation, never during page initialization.
-    for old, new, count in [
-        ('a(n(1779)),o=n(5349)', 'a(window.desktopLog),o=n(5349)', 1),
-        ('var _=n(9896),E=', 'var E=', 1), ('_.readFile(e,', 'n(9896).readFile(e,', 1),
-        ('=window.require("net"),', '=()=>window.require("net"),', 2),
-        ('f.connect({port:o})', 'f().connect({port:o})', 1),
-        ('d.createServer()', 'd().createServer()', 1),
-    ]:
-        if runtime.count(old) != count:
-            raise ValueError('Unexpected ordinary runtime: ' + old)
-        runtime = runtime.replace(old, new)
-    (native / 'desktop_runtime.js').write_text('((__dirname)=>{\n' + runtime + '\n})(desktopBootstrap.root+"/pedestal/js");\n')
-    platform = (native / 'platform.js').read_text()
-    adapter = (native / 'sandbox_platform.js').read_text()
-    platform = (platform[:platform.index("const { failure }")] + adapter +
-                platform[platform.index('let installed'):platform.index('function unpack(')] +
-                platform[platform.index('function report('):platform.index('function onMessage(')] +
-                platform[platform.index('function isLanguage('):])
-    platform = platform.replace("fs, fsPromise: fs.promises, path,\n      spawn: require('child_process').spawn", 'fs, path')
-    platform = platform.replace('module.exports = Object.freeze(platform);',
-                                'window.desktopPlatformAdapter = Object.freeze(platform);')
     for relative, begin, end, export in [
         ('pedestal/js/1605.chunk.js', '0x5465:(_0x32ccc6,_0x2c4232,_0x25d93e)=>{', '},0x5b50:', '_0x32ccc6'),
         ('plugin/im/dist/static/js/common.js', '621605:(e,t,n)=>{', '},823376:', 'e'),
@@ -128,20 +147,6 @@ def assemble(app, integration):
                 text = text.replace(old, new)
         pos = text.index(begin)
         target.write_text(text[:text.index('{', pos) + 1] + export + '.exports=window.require("fs")' + text[text.index(end, pos):])
-    (native / 'desktop_platform.js').write_text('(() => {\n' + platform + '\n})();\n')
-    events = events_path.read_text()
-    (native / 'desktop_events.js').write_text('window.desktopEvents = ((module)=>{\n' + events +
-        '\nreturn module.exports;})({exports:{}});\n')
-    scripts = ''.join(f'<script src="../native/{name}.js"></script>' for name in
-                      ('desktop_events', 'sandbox_browser', 'desktop_languages', 'desktop_platform', 'desktop_runtime'))
-    index.write_text(html.replace(anchor, scripts + anchor))
-    plugin_scripts = ''.join(f'<script src="../../../native/{name}.js"></script>' for name in
-                             ('desktop_events', 'sandbox_browser', 'desktop_languages', 'desktop_runtime'))
-    for page in ('hwaUt/dist/index.html', 'OneWIFI/dist/index.html',
-                 'conference/dist/index.html', 'conference/dist/hwmService.html'):
-        filename = app / 'plugin' / page
-        text = filename.read_text()
-        filename.write_text(text.replace('<script ', plugin_scripts + '<script ', 1))
     # Preserve the SDK's response table; no library handles or native request
     # payloads cross the document boundary.
     http = app / 'libraries/js/httpWithRsSdk.js'

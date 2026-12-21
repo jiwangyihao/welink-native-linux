@@ -25,7 +25,7 @@ function install() {
   const { app } = electron;
   const appRoot = fs.realpathSync(app.getAppPath());
   const product = forVendor(JSON.parse(fs.readFileSync(path.join(appRoot, 'package.json'), 'utf8')));
-  if (product.id === 'welink') app.enableSandbox();
+  app.enableSandbox();
   const override = process.env.WELINK_NATIVE_PROFILE_DIR;
   if (override && !path.isAbsolute(override)) throw new Error('WELINK_NATIVE_PROFILE_DIR must be absolute');
   // This is a new native profile. No Wine registry, account directory or key
@@ -191,7 +191,7 @@ function start() {
     };
     return view;
   }
-  const createWindow = product.id === 'welink' ? require('./sandbox_main')(electron, appRoot) : Reflect.construct;
+  const createWindow = require('./sandbox_main')(electron, appRoot);
   const MainBrowserWindow = new Proxy(electron.BrowserWindow, {
     construct(Target, args) { return guardMainBrowserWindow(createWindow(Target, args)); }
   });

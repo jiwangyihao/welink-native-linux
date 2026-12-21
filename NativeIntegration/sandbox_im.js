@@ -1,7 +1,7 @@
 'use strict';
 const path = require('path');
 
-module.exports = function installIm({ app, ipcMain }, root, trusted) {
+module.exports = function installIm({ app, ipcMain, base }, root, trusted) {
   let owner;
   let bindings;
   const shutdown = [];
@@ -32,7 +32,6 @@ module.exports = function installIm({ app, ipcMain }, root, trusted) {
     const archive = ffi.Library('db_import_export_tools', {
       CallBack: ['int', ['pointer']], Shutdown: ['int', []]
     });
-    const base = path.join(app.getPath('appData'), 'WeLink');
     const logs = path.join(base, 'log', 'imNew');
     const db = path.join(base, 'appdata', 'IM');
     return [

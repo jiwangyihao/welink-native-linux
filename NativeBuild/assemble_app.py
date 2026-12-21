@@ -1531,6 +1531,8 @@ def install_overrides(args, app):
     install_renderer_data(app)
     install_renderer_repairs(app)
     install_native_updates(app)
+    from general_sandbox import assemble_hit
+    assemble_hit(app, args.native_integration)
     verify_ffi_hook(app)
 
 

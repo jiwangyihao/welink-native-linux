@@ -1,7 +1,7 @@
 'use strict';
 const path = require('path');
 
-module.exports = function installServices({ app, ipcMain }, root, trusted, trustedHttp) {
+module.exports = function installServices({ app, ipcMain, base }, root, trusted, trustedHttp) {
   const services = new Map();
   let serial = 0;
   function service(library, prefix) {
@@ -67,7 +67,7 @@ module.exports = function installServices({ app, ipcMain }, root, trusted, trust
   async function prepareStorage() {
     const profile = app.getPath('appData');
     const kmcdir = path.join(profile, 'kmc');
-    const configured = await sqlite(79, { _dbpath: path.join(profile, 'WeLink', 'appdata'), _kmcpath: kmcdir });
+    const configured = await sqlite(79, { _dbpath: path.join(base, 'appdata'), _kmcpath: kmcdir });
     if (configured.result !== 0) throw new Error('Database configuration failed');
     const existing = await sqlite(78, {});
     if (existing.result !== 0 || typeof existing.param?.secvalue !== 'string') throw new Error('Invalid storage metadata');
@@ -114,6 +114,40 @@ module.exports = function installServices({ app, ipcMain }, root, trusted, trust
       if (!authorize(event) || args.length) throw new Error('Invalid desktop request');
       return action();
     });
+  }
+  const client = require(path.join(root, 'pedestal/resources/config/userConfig.json'));
+  if (client.APP_ID === 'cn.edu.hit.welink') {
+    // Only the pinned pre-login metadata request. No page-supplied URL,
+    // headers, tenant, session cookies or redirects.
+    let lookup;
+    operation('tenant', () => lookup ||= new Promise((resolve, reject) => {
+      const request = require('electron').net.request({ method: 'POST', redirect: 'error',
+        url: 'https://api.welink.huaweicloud.com/mcloud/mag/pc/v1/enterprise/auth/info' });
+      const timer = setTimeout(() => { request.abort(); reject(new Error('Tenant lookup timed out')); }, 15000);
+      request.once('close', () => clearTimeout(timer));
+      request.on('error', reject);
+      request.on('response', response => {
+        const chunks = [];
+        let size = 0;
+        response.on('error', reject);
+        response.on('data', chunk => {
+          size += chunk.length;
+          if (size > 1048576) {
+            request.abort();
+            reject(new Error('Oversized tenant response'));
+          } else chunks.push(chunk);
+        });
+        response.once('end', () => {
+          if (response.statusCode !== 200) return reject(new Error('Tenant HTTP ' + response.statusCode));
+          try { resolve({ recv_body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }); }
+          catch (error) { reject(error); }
+        });
+      });
+      request.setHeader('Content-Type', 'application/json');
+      request.setHeader('lang', app.getLocale().startsWith('zh') ? 'zh' : 'en');
+      request.write(JSON.stringify({ tenantid: client.PRESET_TENANT_ID }));
+      request.end();
+    }).finally(() => { lookup = null; }));
   }
   operation('device', () => common(7, {}));
   ipcMain.handle('welink:desktop-locale', (event, language, ...rest) => {

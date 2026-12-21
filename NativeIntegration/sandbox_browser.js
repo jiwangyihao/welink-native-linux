@@ -72,7 +72,7 @@
     configure({ categories }) {
       for (const name of Object.keys(categories)) if (!levels.has(name)) levels.set(name, new Map());
     },
-    getLogger(name) {
+    getLogger(name = 'default') {
       const context = new Map();
       const logger = { addContext(key, value) { context.set(key, value); } };
       for (const level of ['trace', 'debug', 'info', 'warn', 'error', 'fatal']) {
@@ -151,6 +151,7 @@
     throw new DOMException('Desktop operation not permitted', 'NotAllowedError');
   };
   window.require = name => {
+    if (name === root + '/native/update_renderer' && window.desktopUpdate) return window.desktopUpdate;
     if (name === root + '/native/platform' || name === root + '/native/platform.js') return window.desktopPlatformAdapter;
     if (!modules.has(name)) {
       const id = typeof name === 'string' && /^[a-z_]+$/.test(name) ? name : 'external';

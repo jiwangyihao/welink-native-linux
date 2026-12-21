@@ -16,10 +16,14 @@ module.exports = function createSandbox({ ipcMain }, root) {
       frame.url.split(/[?#]/, 1)[0] === target;
   }
   const servicePage = pathToFileURL(path.join(root, 'plugin/conference/dist/hwmService.html')).href;
-  require('./sandbox_services')({ app: require('electron').app, ipcMain }, root, trusted,
+  const { app } = require('electron');
+  const { APP_ID } = require(path.join(root, 'pedestal/resources/config/userConfig.json'));
+  const directory = APP_ID === 'cn.edu.hit.welink' ? APP_ID : 'WeLink';
+  const host = { app, ipcMain, base: path.join(app.getPath('appData'), directory) };
+  require('./sandbox_services')(host, root, trusted,
     event => trusted(event) || trusted(event, servicePage));
-  require('./sandbox_im')({ app: require('electron').app, ipcMain }, root, trusted);
-  require('./sandbox_conference')({ app: require('electron').app, ipcMain }, root, owned);
+  require('./sandbox_im')(host, root, trusted);
+  require('./sandbox_conference')(host, root, owned);
   const catalog = require(path.join(root, 'pedestal/resources/language/i18n.js'));
   ipcMain.on('welink:desktop-plugin', (event, id, schema, eventId, ...rest) => {
     if (!trusted(event) || rest.length || typeof id !== 'string' ||
