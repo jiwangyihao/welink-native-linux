@@ -135,7 +135,7 @@ def build(args):
         tools.mkdir()
         helpers = ["delta.py", "install_desktop.py"]
         if not bundled:
-            helpers.extend(("acquire.py", "acquire_image_inputs.py", "extract_asar.py",
+            helpers.extend(("derived.py", "acquire.py", "acquire_image_inputs.py", "extract_asar.py",
                             "image-inputs.lock.json", "image-inputs.welink.lock.json",
                             "custom-background.integrity.json"))
         for name in helpers:

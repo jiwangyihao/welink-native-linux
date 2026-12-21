@@ -17,6 +17,7 @@ if not (TOOLS / "native_product.py").is_file():
     sys.path.insert(0, str(ROOT.parent / "NativeIntegration"))
 from native_product import PRODUCTS, for_vendor, parse_build, parse_metadata
 from delta import apply_patch, literal_size, make_patch
+from derived import DERIVED, derive
 
 HASH = re.compile(r"[0-9a-f]{64}\Z")
 ELECTRON = frozenset(("electron", "chrome_crashpad_handler", "chrome_100_percent.pak",
@@ -92,6 +93,8 @@ def _catalog_patch(provider, catalog):
 
 
 def public_literal(name):
+    if name in DERIVED:
+        return False
     if name in ELECTRON or (name.startswith("locales/") and name.endswith(".pak")):
         return True
     if name.startswith("resources/app/native/vendor/management/"):
@@ -196,6 +199,10 @@ def create(image, inputs, output, source_commit, product=None):
             item["source"] = "sandbox"
             shutil.copyfile(source, output / "chrome-sandbox")
             (output / "chrome-sandbox").chmod(0o755)
+        elif name in DERIVED:
+            if product["id"] != "welink" or derive(image, name) != source.read_bytes():
+                raise ValueError("Unexpected renderer asset: " + name)
+            item["source"] = "derived"
         elif name == SDK_LOG_CATALOG:
             # Older seeds carry this as payload; keep accepting them in load().
             origin = json.loads((inputs / "image-inputs.lock.json").read_bytes())["hrtc"]["archive"]
@@ -274,6 +281,11 @@ def load(root):
         if item.get("mode") not in (0o644, 0o755):
             raise ValueError("Unsafe image permissions")
         source = item.get("source")
+        if source == "derived" or name in DERIVED:
+            if (source != "derived" or name not in DERIVED or parsed["product"]["id"] != "welink" or
+                    set(item) != {"source", "sha256", "size", "mode"}):
+                raise ValueError("Invalid renderer recipe: " + name)
+            continue
         if source == "sandbox":
             if name != "chrome-sandbox":
                 raise ValueError("Invalid privileged image entry")
@@ -331,7 +343,15 @@ def materialize(root, inputs, image, manifest, sandbox, progress=print, namespac
     root, inputs, image = map(Path, (root, inputs, image))
     image.mkdir(mode=0o700)
     total = len(manifest["files"])
-    for index, (name, item) in enumerate(manifest["files"].items(), 1):
+    files = manifest["files"]
+    # JSON object order is immaterial; the conference bundle consumes both
+    # earlier derivations and several patched files from the ordinary pass.
+    def ordered_names():
+        yield from (name for name in files if name not in DERIVED)
+        yield from (name for name in DERIVED if name in files)
+
+    for index, name in enumerate(ordered_names(), 1):
+        item = files[name]
         target = image / relative(name)
         target.parent.mkdir(parents=True, exist_ok=True)
         if target.parent.resolve() != target.parent:
@@ -340,6 +360,12 @@ def materialize(root, inputs, image, manifest, sandbox, progress=print, namespac
             target.symlink_to(item["link"])
         elif item["source"] == "sandbox":
             sandbox(root / "chrome-sandbox", image, item["sha256"])
+        elif item["source"] == "derived":
+            data = derive(image, name)
+            if len(data) != item["size"] or hashlib.sha256(data).hexdigest() != item["sha256"]:
+                raise ValueError("Renderer asset differs: " + name)
+            target.write_bytes(data)
+            target.chmod(item["mode"])
         else:
             source = root / "payload" / relative(name) if item["source"] == "payload" else (
                 inputs / ("vendor-app" if item["source"] == "vendor" else "providers") / relative(item["path"]))

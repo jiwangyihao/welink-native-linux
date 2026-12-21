@@ -220,7 +220,7 @@ class SeedTests(unittest.TestCase):
             shutil.copyfile(sources / name, self.output / name)
         tools = self.output / "tools"
         tools.mkdir()
-        for name in ("acquire.py", "acquire_image_inputs.py", "extract_asar.py", "delta.py", "install_desktop.py",
+        for name in ("acquire.py", "acquire_image_inputs.py", "extract_asar.py", "delta.py", "derived.py", "install_desktop.py",
                      "image-inputs.lock.json", "image-inputs.welink.lock.json", "custom-background.integrity.json"):
             shutil.copyfile(seed.TOOLS / name, tools / name)
         for name in ("native_product.py", "native_products.json"):
@@ -327,6 +327,32 @@ class SeedTests(unittest.TestCase):
 class OrdinarySeedTests(SeedTests):
     PRODUCT = "welink"
 
+    def test_language_bundle_rebuilt_from_private_files_before_verification(self):
+        lines = [b"const desktopLanguages = {}, wifiLanguages = {};"]
+        for variable, base in [("desktopLanguages", "pedestal"), ("wifiLanguages", "plugin/OneWIFI/dist")]:
+            for code in ("1033", "2052"):
+                lines.append(f"{variable}[{code}] = () => Object.assign({{}},".encode())
+                for filename in ("a.js", "z.js"):
+                    path = f"{base}/resources/language/{code}/{filename}"
+                    data = f"module.exports = 'PRIVATE_LANGUAGE_{code}_{filename}';\r\n".encode()
+                    self.put(self.inputs / "vendor-app" / path, data)
+                    self.put(self.image / "resources/app" / path, data)
+                    lines.append(b"((module)=>{\n" + data.replace(b"\r\n", b"\n") +
+                                 b"\nreturn module.exports;})({exports:{}}),")
+                lines.append(b");")
+        name = "resources/app/native/desktop_languages.js"
+        expected = b"\n".join(lines)
+        self.put(self.image / name, expected)
+        self.package()
+        self.assertFalse((self.output / "payload" / name).exists())
+        self.assertNotIn(b"PRIVATE_LANGUAGE", (self.output / "seed.json").read_bytes())
+        manifest = seed.load(self.output)
+        self.assertEqual((self.materialize(manifest) / name).read_bytes(), expected)
+        manifest["files"][name]["source"] = "payload"
+        (self.output / "seed.json").write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "Invalid renderer recipe"):
+            seed.load(self.output)
+
 
 class GraphicsDependencyTests(unittest.TestCase):
     def test_native_package_declares_all_mandatory_ia32_graphics_packages(self):
@@ -366,7 +392,7 @@ class PackageActivationTests(unittest.TestCase):
             shutil.copyfile(sources / name, self.package / name)
         tools = self.package / "tools"
         tools.mkdir()
-        for name in ("acquire.py", "acquire_image_inputs.py", "extract_asar.py", "delta.py", "install_desktop.py",
+        for name in ("acquire.py", "acquire_image_inputs.py", "extract_asar.py", "delta.py", "derived.py", "install_desktop.py",
                      "image-inputs.lock.json", "image-inputs.welink.lock.json", "custom-background.integrity.json"):
             shutil.copyfile(seed.TOOLS / name, tools / name)
         for name in ("native_product.py", "native_products.json"):

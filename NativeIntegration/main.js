@@ -25,6 +25,7 @@ function install() {
   const { app } = electron;
   const appRoot = fs.realpathSync(app.getAppPath());
   const product = forVendor(JSON.parse(fs.readFileSync(path.join(appRoot, 'package.json'), 'utf8')));
+  if (product.id === 'welink') app.enableSandbox();
   const override = process.env.WELINK_NATIVE_PROFILE_DIR;
   if (override && !path.isAbsolute(override)) throw new Error('WELINK_NATIVE_PROFILE_DIR must be absolute');
   // This is a new native profile. No Wine registry, account directory or key
@@ -95,25 +96,14 @@ function install() {
     });
   });
 
-  installation = Object.freeze({ appRoot, profileRoot, profileGateFd: profileGate.fd, dispose });
+  installation = Object.freeze({ appRoot, product, profileRoot, profileGateFd: profileGate.fd, dispose });
   return installation;
 }
 
 function start() {
-  const { appRoot } = install();
+  const { appRoot, product } = install();
   const mainFile = path.join(appRoot, 'main.jsc');
-  const iconDirectory = path.join(appRoot, 'pedestal/resources/icon');
-  const windowsIcon = path.join(iconDirectory, 'app.ico');
-  const linuxIcon = path.join(iconDirectory, 'app.png');
-  // The vendor main bundle chooses ICO for every non-macOS host. Select the
-  // real Linux resource for that bundle without changing Node's shared path API.
-  const mainPaths = Object.freeze({
-    ...path,
-    join(...parts) {
-      const result = path.join(...parts);
-      return result === windowsIcon ? linuxIcon : result;
-    }
-  });
+  const mainPaths = require('./main_paths')(appRoot);
   let activeResizeWindow = null;
   const resizeTimers = new WeakMap();
   const originalSetTimeout = global.setTimeout;
@@ -201,11 +191,12 @@ function start() {
     };
     return view;
   }
+  const createWindow = product.id === 'welink' ? require('./sandbox_main')(electron, appRoot) : Reflect.construct;
   const MainBrowserWindow = new Proxy(electron.BrowserWindow, {
-    construct(Target, args) { return guardMainBrowserWindow(Reflect.construct(Target, args, Target)); }
+    construct(Target, args) { return guardMainBrowserWindow(createWindow(Target, args)); }
   });
   const MainBrowserView = new Proxy(electron.BrowserView, {
-    construct(Target, args) { return guardMainBrowserView(Reflect.construct(Target, args, Target)); }
+    construct(Target, args) { return guardMainBrowserView(createWindow(Target, args)); }
   });
   const mainIpc = createMainIpc({ electron, appRoot, startupArgs: process.argv });
   // The vendor's wildcard import copies Electron's accessor descriptors. A
@@ -246,7 +237,7 @@ function start() {
   }
   // The vendor bootstrap appends these process-wide switches before app.ready.
   // In particular, no-sandbox prevents the sandboxed SSO view from using the
-  // shared-memory broker. Let Electron apply each renderer's own preferences.
+  // shared-memory broker. Never let the bootstrap disable process isolation.
   for (const flag of ['no-sandbox', 'disable-gpu-sandbox', 'ignore-certificate-errors']) {
     electron.app.commandLine.removeSwitch(flag);
   }

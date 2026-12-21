@@ -10,6 +10,7 @@ from pathlib import Path
 import stat
 import zlib
 from delta import apply_patch, literal_size, make_patch
+import derived
 
 _spec = importlib.util.spec_from_file_location('package_native_product', Path(__file__).resolve().parent.parent / 'NativeIntegration/native_product.py')
 _product = importlib.util.module_from_spec(_spec)
@@ -52,6 +53,7 @@ if (not identity or not baseline or identity['product']!=baseline['product'] or
 product=identity['product']
 
 __APPLY_PATCH__
+__DERIVED_RESOURCES__
 
 # Authorization is ONLY a hardlink of an already root-owned immutable SUID
 # sandbox. Both source and destination are held open by the unprivileged
@@ -191,7 +193,12 @@ def main():
                 target=image/name
                 target.parent.mkdir(parents=True,exist_ok=True)
                 if target.parent.resolve()!=target.parent: raise RuntimeError('Output traverses a symlink: '+name)
-                if name=='chrome-sandbox':
+                if name in DERIVED:
+                    data=derive(image,name)
+                    if sha(data)!=item['sha256']: raise RuntimeError('Invalid derived resource: '+name)
+                    target.write_bytes(data)
+                    target.chmod(item['mode'])
+                elif name=='chrome-sandbox':
                     if args.namespace_sandbox:
                         sandbox_copy(old/name,image,item['sha256'])
                     else:
@@ -261,8 +268,15 @@ def main():
     def release_name(value):
         return product['stateName'] + '-' + parse_build(value)['version']
     patches = {}
+    # Ordered JSON inventory: source files precede resources built from them.
+    for name in derived.DERIVED:
+        if name in new:
+            item = new.pop(name)
+            if 'link' in item or hashlib.sha256(derived.derive(args.image, name)).hexdigest() != item['sha256']:
+                raise ValueError('Derived resource differs from sealed image: ' + name)
+            new[name] = item
     for name, item in new.items():
-        if 'link' in item or old.get(name) == item: continue
+        if name in derived.DERIVED or 'link' in item or old.get(name) == item: continue
         data = (args.image/name).read_bytes()
         previous = (args.base_image/name).read_bytes() if name in old else b''
         first_party = (name.startswith('resources/app/native/') and
@@ -290,6 +304,7 @@ def main():
         helpers = '\n\n'.join(inspect.getsource(function) for function in (_product.parse_version, parse_build, _product.for_vendor,
                                                                          parse_metadata, _product.assert_profile_product))
         output.write(INSTALLER.replace('__APPLY_PATCH__', inspect.getsource(apply_patch))
+                     .replace('__DERIVED_RESOURCES__', inspect.getsource(derived))
                      .replace('__PRODUCTS__', repr(_product.PRODUCTS)).replace('__PRODUCT_HELPERS__', helpers)
                      .replace('__IDENTITY__', json.dumps(identity, separators=(',', ':'))).replace('__DATA__', repr(encoded)))
     args.output.chmod(0o755)

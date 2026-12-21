@@ -48,7 +48,7 @@ NATIVE_EXECUTABLES = ("welink-import-export-worker", "welink-voice-worker", "wel
 NATIVE_HELPERS = (
     "main.js", "desktop_main.js", "ffi.js", "platform.js", "platform_main.js", "platform_settings.js",
     "native_product.js", "native_product.py", "native_products.json",
-    "module_config.js",
+    "main_paths.js", "module_config.js",
     "update_config.js", "update_main.js", "update_renderer.js",
     "update_manifest.js", "update_download.js", "update_install.js", "update_supervisor.py",
     "update_readiness.js", "update_progress.html", "update_progress.js", "update_progress_preload.js",
@@ -1459,9 +1459,11 @@ def install_overrides(args, app):
         from general_core import install as install_core
         from general_conference import install as install_conference
         from general_data import install as install_data
+        from general_sandbox import assemble as assemble_sandbox
         install_core(app, require)
         install_conference(app, require)
         install_data(app, require)
+        assemble_sandbox(app, args.native_integration)
         verify_ffi_hook(app)
         return
     # The Linux facade used to initialize auth before the native service could decline the link.
